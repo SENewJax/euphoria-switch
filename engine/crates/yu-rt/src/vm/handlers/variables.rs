@@ -1403,7 +1403,7 @@ impl Vm {
                         Self::apply_scriptpos(st, sp, sid);
                     } else if let Some(target_st) = self.exec.get_mut(&target_id) {
                         Self::apply_scriptpos(target_st, sp, sid);
-                    } else if self.task_view().iter().any(|n| n.id == target_id && !n.finished) {
+                    } else if self.task_view.live(&target_id).is_some() {
                         let mut fresh = ExecState::new(sid, sp.pc);
                         Self::apply_scriptpos(&mut fresh, sp, sid);
                         self.exec.insert(target_id.clone(), Box::new(fresh));
@@ -1489,13 +1489,9 @@ impl Vm {
             }
         }
 
-        let id = id.unwrap_or_else(|| task.id.clone());
+        let id = id.as_deref().unwrap_or(&task.id);
 
-        let node_facts = self
-            .task_view()
-            .iter()
-            .find(|n| n.id == id && !n.finished)
-            .map(|n| (n.enabled, n.active, n.priority));
+        let node_facts = self.task_view.live(id).map(|n| (n.enabled, n.active, n.priority));
 
         let Some((enabled, active, priority)) = node_facts else {
             if let Some(t) = &target {
@@ -1562,7 +1558,7 @@ impl Vm {
         let is_self = id == task.id;
 
         let facts = {
-            let exec: Option<&ExecState> = if is_self { Some(&*st) } else { self.exec_of(&id) };
+            let exec: Option<&ExecState> = if is_self { Some(&*st) } else { self.exec_of(id) };
             match exec {
                 Some(exec) => TaskinfoFacts {
                     sid: exec.script_id,
@@ -1605,7 +1601,7 @@ impl Vm {
             "LOOPNEST" => Value::Int(facts.loop_nest),
 
             "SCRIPTPOS" => {
-                let exec = if is_self { Some(&*st) } else { self.exec_of(&id) };
+                let exec = if is_self { Some(&*st) } else { self.exec_of(id) };
                 self.scriptpos_value(exec, facts.sid, facts.pc)?
             }
             _ => unreachable!("ORDER covers every branch"),
@@ -1620,7 +1616,7 @@ impl Vm {
                 .is_some_and(|slot| present.contains(&slot));
             if query == "FILENO0" && scriptpos_present {
                 let blob = {
-                    let exec = if is_self { Some(&*st) } else { self.exec_of(&id) };
+                    let exec = if is_self { Some(&*st) } else { self.exec_of(id) };
                     self.scriptpos_value(exec, facts.sid, facts.pc)?
                 };
                 self.write_taskinfo_value(st, t, "SCRIPTPOS", &blob)?;

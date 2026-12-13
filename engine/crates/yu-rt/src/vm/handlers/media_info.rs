@@ -137,8 +137,15 @@ impl Vm {
                     _ => None,
                 });
             if let Some(file) = file {
-                match self.probe_movie_codec(file) {
-                    yu_format::movie::MovieCodec::Missing => {
+                // MOVIE accepts every readable container. Only MOVIEINFO asks
+                // for a codec. Let the playback host consume the same read.
+                let bytes = if self.movie_host.is_some() {
+                    self.open_asset(file)
+                } else {
+                    self.open_asset_prefix(file, yu_format::movie::PROBE_BYTES)
+                };
+                match bytes {
+                    None => {
                         self.report(diag::recoverable(
                             code::rt::MOVIE_FILE,
                             Boundary::Script,
@@ -148,20 +155,11 @@ impl Vm {
                             ),
                         ));
                     }
-                    _ => {
+                    Some(bytes) => {
                         self.movie.file = Some(file.clone());
                         self.movie.playing = false;
-                        if self.movie_host.is_some() {
-                            let bytes = self.open_asset(file);
-                            let result = match (self.movie_host.as_mut(), bytes) {
-                                (Some(host), Some(bytes)) => host.open(file, &bytes),
-                                _ => Err(diag::recoverable(
-                                    code::rt::MOVIE_FILE,
-                                    Boundary::Script,
-                                    format!("MOVIE movie read failed: {}", String::from_utf8_lossy(file)),
-                                )),
-                            };
-                            if let Err(d) = result {
+                        if let Some(host) = self.movie_host.as_mut() {
+                            if let Err(d) = host.open_owned(file, bytes) {
                                 let d = self.locate(d);
                                 self.report(d);
                             }
@@ -414,6 +412,10 @@ impl Vm {
 
     pub(super) fn op_info(&mut self, st: &mut ExecState, cmd: &Cmd, name: &str) -> Result<StepOutcome, VmError> {
         let params: &[String] = &cmd.param_names;
+        if let Some(query) = cmd.constant_query.as_ref().filter(|_| !self.record_events) {
+            let dest = self.eval_lvalue_window(st, &cmd.windows[query.destination])?;
+            return self.query_info_into(st, name, params, &query.args, std::slice::from_ref(&dest));
+        }
 
         let mut targets: smallvec::SmallVec<[crate::expr::LValue; 1]> = smallvec::SmallVec::new();
 
@@ -460,6 +462,17 @@ impl Vm {
             ));
             return Ok(StepOutcome::Continue);
         }
+        self.query_info_into(st, name, params, &query_args, &targets)
+    }
+
+    fn query_info_into(
+        &mut self,
+        st: &ExecState,
+        name: &str,
+        params: &[String],
+        query_args: &[ArgValue],
+        targets: &[crate::expr::LValue],
+    ) -> Result<StepOutcome, VmError> {
         let Some(mut host) = self.graphics_host.take() else {
             self.report_unimplemented(
                 name,
@@ -468,8 +481,8 @@ impl Vm {
             return Ok(StepOutcome::Continue);
         };
 
-        let result = host.query(name, &query_args);
-        let mut value = match result {
+        let result = host.query(name, query_args);
+        let value = match result {
             Ok(v) => Some(v),
             Err(d) => {
                 let wanted = query_args.iter().find_map(|a| {
@@ -483,7 +496,7 @@ impl Vm {
                     let slot_of = |want: &str| params.iter().position(|p| p == want).map(|i| i as u8);
                     if let (Some(mfile_slot), Some(id_slot)) = (slot_of("MFILE"), slot_of("ID")) {
                         let idno_slot = slot_of("IDNO").or_else(|| slot_of("NO"));
-                        let mut ask: Vec<ArgValue> = query_args
+                        let mut ask: smallvec::SmallVec<[ArgValue; 3]> = query_args
                             .iter()
                             .filter(|a| a.slot == id_slot || Some(a.slot) == idno_slot)
                             .cloned()
@@ -498,7 +511,7 @@ impl Vm {
                                     Some("SX") => Some(Value::Int(i64::from(w))),
                                     Some("SY") => Some(Value::Int(i64::from(h))),
 
-                                    _ => host.query(name, &query_args).ok(),
+                                    _ => host.query(name, query_args).ok(),
                                 };
                             }
                         }
@@ -515,10 +528,11 @@ impl Vm {
             }
         };
         self.graphics_host = Some(host);
-        if let Some(v) = value.take() {
-            for t in &targets {
+        if let (Some(v), Some((last, others))) = (value, targets.split_last()) {
+            for t in others {
                 self.write_target(st, t, &v)?;
             }
+            self.write_target_owned(st, last, v)?;
         }
         Ok(StepOutcome::Continue)
     }

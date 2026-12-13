@@ -152,19 +152,32 @@ impl DirSource {
             Some(bytes)
         }
     }
-}
 
-impl DataSource for DirSource {
-    fn open(&self, path: &LookupKey) -> Result<Vec<u8>, Diag> {
+    fn read_file(&self, path: &LookupKey, read: impl FnOnce(&Path) -> io::Result<Vec<u8>>) -> Result<Vec<u8>, Diag> {
         let Some(real) = self.files.get(path) else {
             return Err(missing(path, self.source_name()));
         };
-        fs::read(real).map_err(|e| {
+        read(real).map_err(|e| {
             if e.kind() == io::ErrorKind::NotFound {
                 missing(path, self.source_name())
             } else {
                 io_error(real, e)
             }
+        })
+    }
+}
+
+impl DataSource for DirSource {
+    fn open(&self, path: &LookupKey) -> Result<Vec<u8>, Diag> {
+        self.read_file(path, |real| fs::read(real))
+    }
+
+    fn open_prefix(&self, path: &LookupKey, max: usize) -> Result<Vec<u8>, Diag> {
+        use std::io::Read;
+        self.read_file(path, |real| {
+            let mut head = Vec::with_capacity(max.min(4096));
+            fs::File::open(real)?.take(max as u64).read_to_end(&mut head)?;
+            Ok(head)
         })
     }
 
@@ -217,6 +230,9 @@ mod tests {
         let png = LookupKey::new(b"cg/ev/a.png", Codec::Cp932).unwrap();
         assert!(src.exists(&png));
         assert_eq!(src.open(&png).unwrap(), b"png");
+        assert_eq!(src.open_prefix(&png, 2).unwrap(), b"pn");
+        assert_eq!(src.open_prefix(&png, 0).unwrap(), b"");
+        assert_eq!(src.open_prefix(&png, usize::MAX).unwrap(), b"png");
         let root_list = src.list(&LookupKey::root()).unwrap();
         let names: Vec<&[u8]> = root_list.iter().map(|e| e.name.as_slice()).collect();
         assert_eq!(names, vec![b"cg".as_slice(), b"root.txt"]);

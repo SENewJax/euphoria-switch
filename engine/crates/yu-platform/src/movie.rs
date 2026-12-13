@@ -22,6 +22,9 @@ pub struct PlmMovieHost {
     geometry: MovieGeometry,
 
     rgba: Vec<u8>,
+    frame_ready: bool,
+    chroma_columns: Vec<usize>,
+    chroma_width: usize,
 
     size: (u32, u32),
 
@@ -57,6 +60,9 @@ impl PlmMovieHost {
             volume: 256,
             geometry: MovieGeometry::default(),
             rgba: Vec::new(),
+            frame_ready: false,
+            chroma_columns: Vec::new(),
+            chroma_width: 0,
             size: (0, 0),
             frame_time: None,
             has_audio: false,
@@ -103,6 +109,11 @@ impl PlmMovieHost {
         }
         let chroma_w = frame.cr.width;
         let chroma_h = frame.cr.height;
+        if self.chroma_columns.len() != w || self.chroma_width != chroma_w {
+            self.chroma_width = chroma_w;
+            self.chroma_columns.clear();
+            self.chroma_columns.extend((0..w).map(|x| x * chroma_w / w));
+        }
         for y in 0..h {
             let row = y * w;
             let cy = if chroma_h == 0 {
@@ -110,12 +121,7 @@ impl PlmMovieHost {
             } else {
                 (y * chroma_h / h).min(chroma_h - 1)
             };
-            for x in 0..w {
-                let cx = if chroma_w == 0 {
-                    0
-                } else {
-                    (x * chroma_w / w).min(chroma_w - 1)
-                };
+            for (x, &cx) in self.chroma_columns.iter().enumerate() {
                 let luma = frame.y.data[row + x] as i32;
                 let cb = frame.cb.data[cy * chroma_w + cx] as i32 - 128;
                 let cr = frame.cr.data[cy * chroma_w + cx] as i32 - 128;
@@ -130,11 +136,12 @@ impl PlmMovieHost {
                 self.rgba[o + 3] = 255;
             }
         }
+        self.frame_ready = true;
     }
 
     fn current(&self) -> Option<MovieFrame<'_>> {
         let (w, h) = self.size;
-        if w == 0 || h == 0 || self.rgba.is_empty() {
+        if !self.frame_ready || w == 0 || h == 0 || self.rgba.is_empty() {
             return None;
         }
         Some(MovieFrame {
@@ -204,8 +211,12 @@ impl PlmMovieHost {
 }
 
 impl MovieHost for PlmMovieHost {
-    fn open(&mut self, _file: &[u8], bytes: &[u8]) -> Result<(), Diag> {
-        let mut plm = Plm::new(bytes.to_vec());
+    fn open(&mut self, file: &[u8], bytes: &[u8]) -> Result<(), Diag> {
+        self.open_owned(file, bytes.to_vec())
+    }
+
+    fn open_owned(&mut self, _file: &[u8], bytes: Vec<u8>) -> Result<(), Diag> {
+        let mut plm = Plm::new(bytes);
         if !plm.has_headers() {
             return Err(Diag::recoverable("movie.decode", Boundary::Data).with_detail(
                 "movie container/bitstream is not parseable (pl_mpeg supports only MPEG-1 program streams)".to_string(),
@@ -233,6 +244,7 @@ impl MovieHost for PlmMovieHost {
         self.media = Some((w as u32, h as u32));
         self.size = (0, 0);
         self.rgba.clear();
+        self.frame_ready = false;
         self.frame_time = None;
         self.ended = false;
         self.playing = false;
@@ -279,6 +291,20 @@ impl MovieHost for PlmMovieHost {
         self.current()
     }
 
+    fn take_frame(&mut self, now_ms: u64) -> Option<(u32, u32, Vec<u8>)> {
+        // Always advance the audio lead, including ticks between video frames.
+        // The texture store keeps the last frame visible until the next decode.
+        self.frame(now_ms)?;
+        self.frame_ready = false;
+        Some((self.size.0, self.size.1, std::mem::take(&mut self.rgba)))
+    }
+
+    fn recycle_frame_buffer(&mut self, rgba: Vec<u8>) {
+        if !self.frame_ready && rgba.capacity() > self.rgba.capacity() {
+            self.rgba = rgba;
+        }
+    }
+
     fn take_audio(&mut self, out: &mut Vec<i16>) -> Option<MovieAudioInfo> {
         self.take_audio_limited(out, usize::MAX)
     }
@@ -310,6 +336,7 @@ impl MovieHost for PlmMovieHost {
         self.plm = None;
         self.media = None;
         self.rgba.clear();
+        self.frame_ready = false;
         self.size = (0, 0);
         self.frame_time = None;
         self.playing = false;
@@ -334,6 +361,49 @@ impl PlmMovieHost {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn taking_a_decoded_frame_transfers_once_and_reuses_the_returned_pixels() {
+        use southstar_codecs::plmpeg::Plane;
+        let mut host = PlmMovieHost::new();
+        let frame = PlmFrame {
+            time: 0.0,
+            width: 3,
+            height: 2,
+            y: Plane {
+                width: 3,
+                height: 2,
+                data: &[16, 235, 16, 235, 16, 235],
+            },
+            cr: Plane {
+                width: 2,
+                height: 1,
+                data: &[128, 128],
+            },
+            cb: Plane {
+                width: 2,
+                height: 1,
+                data: &[128, 255],
+            },
+        };
+        host.convert_frame(&frame);
+        let first_ptr = host.rgba.as_ptr();
+        let borrowed = host.frame(1).unwrap().rgba.to_vec();
+        let (w, h, pixels) = host.take_frame(2).unwrap();
+        assert_eq!((w, h), (3, 2));
+        assert_eq!(pixels.as_ptr(), first_ptr);
+        assert_eq!(pixels, borrowed);
+        assert_eq!(&pixels[..12], &[0, 0, 0, 255, 255, 255, 255, 255, 0, 0, 255, 255]);
+        host.recycle_frame_buffer(pixels);
+        assert!(host.take_frame(3).is_none());
+        host.convert_frame(&frame);
+        let (_, _, next) = host.take_frame(4).unwrap();
+        assert_eq!(next.as_ptr(), first_ptr);
+        assert_eq!(next, borrowed);
+        host.close();
+        host.recycle_frame_buffer(next);
+        assert!(host.take_frame(5).is_none());
+    }
 
     fn sample() -> Option<Vec<u8>> {
         let root = std::env::var("YURIS_SAMPLE_SDK0495").ok()?;

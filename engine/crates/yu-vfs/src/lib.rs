@@ -52,6 +52,12 @@ pub trait DataSource: Send + Sync {
 
     fn exists(&self, path: &LookupKey) -> bool;
 
+    /// True for payloads backed by a mounted, immutable archive. Mutable
+    /// overlays and loose files must be checked again by consumers.
+    fn is_packed(&self, _path: &LookupKey) -> bool {
+        false
+    }
+
     fn list(&self, path: &LookupKey) -> Result<Vec<Entry>, Diag>;
 
     fn source_name(&self) -> &str;

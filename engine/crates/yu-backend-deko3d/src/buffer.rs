@@ -2,7 +2,7 @@ use super::ffi::*;
 use wgpu_hal as hal;
 
 /// A buffer is CPU-uncached memory, so mappings are coherent: a chunk of a shared block when small (`Pool`), a memory
-/// block of its own when large.
+/// block of its own when large. Upload blocks may be reused after HAL retirement.
 #[derive(Debug)]
 pub struct Buffer {
     pub(crate) memory: Memory,
@@ -15,8 +15,14 @@ pub struct Buffer {
 
 #[derive(Debug)]
 pub(crate) enum Memory {
-    Own(DkMemBlock),
-    Pooled { class: usize, chunk: Chunk },
+    Own {
+        block: DkMemBlock,
+        upload_size: Option<u32>,
+    },
+    Pooled {
+        class: usize,
+        chunk: Chunk,
+    },
 }
 
 // SAFETY: the memory is only freed by `Device::destroy_buffer`; wgpu-core orders access to it.
@@ -38,10 +44,22 @@ impl Buffer {
             None => {
                 let size = super::align_up(size, DK_MEMBLOCK_ALIGNMENT as u64);
                 let size = u32::try_from(size).map_err(|_| hal::DeviceError::OutOfMemory)?;
-                let block = unsafe { super::mem_block(shared.device, size, BUFFER_MEMORY) }
+                // wgpu's staging buffers are fully populated by the CPU. Keep
+                // device, uniform and readback allocations on their usual paths.
+                let upload_size = (desc.usage
+                    == (wgpu_types::BufferUses::MAP_WRITE | wgpu_types::BufferUses::COPY_SRC)
+                    && size <= UPLOAD_BUDGET)
+                    .then_some(size);
+                let cached = upload_size.and_then(|n| shared.buffers.lock().take_upload(n));
+                let block = cached
+                    .or_else(|| unsafe { super::mem_block(shared.device, size, BUFFER_MEMORY) })
+                    .or_else(|| unsafe {
+                        shared.buffers.lock().release_uploads();
+                        super::mem_block(shared.device, size, BUFFER_MEMORY)
+                    })
                     .ok_or(hal::DeviceError::OutOfMemory)?;
                 let (gpu, cpu) = unsafe { (dkMemBlockGetGpuAddr(block), dkMemBlockGetCpuAddr(block).cast()) };
-                (Memory::Own(block), gpu, cpu)
+                (Memory::Own { block, upload_size }, gpu, cpu)
             }
         };
         Ok(Buffer {
@@ -54,10 +72,19 @@ impl Buffer {
         })
     }
 
-    /// Gives the memory back: its block to the system, or its chunk to the pool.
+    /// HAL destroy_buffer runs after all GPU uses of this allocation have retired.
     pub(crate) unsafe fn free(self) {
         match self.memory {
-            Memory::Own(block) => unsafe { dkMemBlockDestroy(block) },
+            Memory::Own {
+                block,
+                upload_size: Some(size),
+            } => unsafe {
+                self._shared.buffers.lock().give_upload(size, block);
+            },
+            Memory::Own {
+                block,
+                upload_size: None,
+            } => unsafe { dkMemBlockDestroy(block) },
             Memory::Pooled { class, chunk } => self._shared.buffers.lock().give(class, chunk),
         }
     }
@@ -88,12 +115,16 @@ pub(crate) struct Chunk {
 pub(crate) struct Pool {
     blocks: std::vec::Vec<DkMemBlock>,
     free: [std::vec::Vec<Chunk>; CLASSES],
+    uploads: std::collections::VecDeque<(u32, DkMemBlock)>,
+    upload_bytes: u32,
 }
 
 /// 256 bytes (WebGPU's uniform offset alignment) to 1 MiB, in 4 MiB blocks.
 const SMALLEST: u32 = 8;
 const CLASSES: usize = 13;
 const POOL_BLOCK: u32 = 4 << 20;
+// A 1024x768 RGBA frame is 3 MiB. Bound retained memory across all upload sizes.
+const UPLOAD_BUDGET: u32 = 12 << 20;
 
 // SAFETY: the pool is only used under `Shared::buffers`' lock.
 unsafe impl Send for Pool {}
@@ -108,7 +139,10 @@ impl Pool {
 
     unsafe fn take(&mut self, device: DkDevice, class: usize) -> Option<Chunk> {
         if self.free[class].is_empty() {
-            let block = unsafe { super::mem_block(device, POOL_BLOCK, BUFFER_MEMORY) }?;
+            let block = unsafe { super::mem_block(device, POOL_BLOCK, BUFFER_MEMORY) }.or_else(|| unsafe {
+                self.release_uploads();
+                super::mem_block(device, POOL_BLOCK, BUFFER_MEMORY)
+            })?;
             self.blocks.push(block);
             let (gpu, cpu) = unsafe { (dkMemBlockGetGpuAddr(block), dkMemBlockGetCpuAddr(block).cast::<u8>()) };
             let size = 1u32 << (class as u32 + SMALLEST);
@@ -127,8 +161,33 @@ impl Pool {
         self.free[class].push(chunk);
     }
 
+    fn take_upload(&mut self, size: u32) -> Option<DkMemBlock> {
+        let pos = self.uploads.iter().rposition(|(bytes, _)| *bytes == size)?;
+        let (bytes, block) = self.uploads.remove(pos)?;
+        self.upload_bytes -= bytes;
+        Some(block)
+    }
+
+    unsafe fn give_upload(&mut self, size: u32, block: DkMemBlock) {
+        self.uploads.push_back((size, block));
+        self.upload_bytes += size;
+        while self.upload_bytes > UPLOAD_BUDGET {
+            let (bytes, old) = self.uploads.pop_front().expect("over budget");
+            self.upload_bytes -= bytes;
+            unsafe { dkMemBlockDestroy(old) };
+        }
+    }
+
+    unsafe fn release_uploads(&mut self) {
+        for (_, block) in self.uploads.drain(..) {
+            unsafe { dkMemBlockDestroy(block) };
+        }
+        self.upload_bytes = 0;
+    }
+
     /// Frees the blocks; the device goes next (`Shared`'s drop).
     pub(crate) unsafe fn destroy(&mut self) {
+        unsafe { self.release_uploads() };
         for block in self.blocks.drain(..) {
             unsafe { dkMemBlockDestroy(block) };
         }

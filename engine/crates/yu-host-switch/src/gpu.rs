@@ -242,6 +242,7 @@ impl GpuPresenter {
     pub fn present(
         &mut self,
         engine: &Engine,
+        batch: yu_render::wgpu::PresentationBatch,
         cursor: (i64, i64),
         hand: bool,
         refresh: bool,
@@ -377,7 +378,7 @@ impl GpuPresenter {
         }
         let commands = encoder.finish();
         let submit = profile.then(Instant::now);
-        self.queue.submit([commands]);
+        batch.submit(commands);
         stats.submit = submit.map(|t| t.elapsed()).unwrap_or_default();
         let present = profile.then(Instant::now);
         self.queue.present(frame);

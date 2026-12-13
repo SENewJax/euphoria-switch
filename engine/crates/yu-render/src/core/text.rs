@@ -187,6 +187,7 @@ enum CachedKind {
     },
 
     Layout {
+        underlay: Vec<TextDrawKey>,
         header: u64,
         prefix: u64,
         visible: usize,
@@ -323,25 +324,7 @@ pub(crate) fn layout_header(layout: &TextLayoutFrame) -> u64 {
 }
 
 fn layout_prefix(layout: &TextLayoutFrame, len: usize) -> u64 {
-    let mut hasher = rustc_hash::FxHasher::default();
-    len.hash(&mut hasher);
-    hash_glyphs(&mut hasher, &layout.glyphs[..len]);
-    hasher.finish()
-}
-
-pub(crate) fn hash_glyphs(hasher: &mut rustc_hash::FxHasher, glyphs: &[yu_gfx::TextGlyph]) {
-    for glyph in glyphs {
-        glyph.bytes.hash(hasher);
-        glyph.codec.hash(hasher);
-        glyph.full.hash(hasher);
-        glyph.x.hash(hasher);
-        glyph.y.hash(hasher);
-        glyph.width.hash(hasher);
-        glyph.height.hash(hasher);
-        glyph.style.hash(hasher);
-        glyph.draw_mode.hash(hasher);
-        glyph.bno.hash(hasher);
-    }
+    layout.glyphs.prefix_hash(len)
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -1575,7 +1558,9 @@ impl TextComposer {
         images: &BTreeMap<Vec<u8>, Rc<Texture>>,
         resolve_base: impl FnOnce(&mut Self) -> Result<Rc<Texture>, String>,
     ) -> Result<(Option<ComposedLayer>, TextPaintStats), String> {
-        if layout.is_some() && !draws.is_empty() {
+        // Image glyphs can change while their draw keys remain identical.
+        // Only cache a mixed layout when the underlay consists of plain text.
+        if layout.is_some() && draws.iter().any(|d| d.image.is_some()) {
             let base = resolve_base(self);
             self.forget_compose_cache(layer);
             let base = base?;
@@ -1598,6 +1583,7 @@ impl TextComposer {
                 let baked_visible = match (&hit.kind, dims_ok) {
                     (
                         CachedKind::Layout {
+                            underlay,
                             header: cached_header,
                             prefix,
                             visible: baked,
@@ -1606,7 +1592,8 @@ impl TextComposer {
                         true,
                     ) if *cached_header == header
                         && visible >= *baked
-                        && layout.glyphs.len() >= *baked
+                        && underlay.len() == draws.len()
+                        && underlay.iter().zip(draws).all(|(key, draw)| key.matches_draw(draw))
                         && layout_prefix(layout, *baked) == *prefix =>
                     {
                         Some(*baked)
@@ -1621,7 +1608,7 @@ impl TextComposer {
                         let CachedKind::Layout { stats, .. } = &hit.kind else {
                             unreachable!("baked_visible must come from Layout entries only");
                         };
-                        let stats = stats.paint_stats(layout.chars);
+                        let stats = stats.paint_stats(layout.chars + draws.len());
                         self.frame_stats.hits += 1;
                         let composed = ComposedLayer {
                             texture: Rc::clone(&hit.texture),
@@ -1635,12 +1622,14 @@ impl TextComposer {
                     Some(baked) if visible > baked => {
                         self.frame_stats.incremental += 1;
                         let CachedKind::Layout {
-                            stats: cached_stats, ..
-                        } = &hit.kind
+                            stats: cached_stats,
+                            underlay,
+                            ..
+                        } = hit.kind
                         else {
                             unreachable!("baked_visible must come from Layout entries only");
                         };
-                        let mut stats = cached_stats.paint_stats(layout.chars);
+                        let mut stats = cached_stats.paint_stats(layout.chars + draws.len());
                         let bytes_before = hit.bytes;
                         let mut texture = match Rc::try_unwrap(hit.texture) {
                             Ok(texture) => texture,
@@ -1684,6 +1673,7 @@ impl TextComposer {
                                         base_key,
                                         texture: texture.clone(),
                                         kind: CachedKind::Layout {
+                                            underlay,
                                             header,
                                             prefix,
                                             visible,
@@ -1727,7 +1717,15 @@ impl TextComposer {
                 Ok(texture) => texture,
                 Err(rc) => (*rc).clone(),
             };
-            let (texture, stats) = self.compose_layer_layout_owned(base, layout);
+            let (texture, stats) = if draws.is_empty() {
+                self.compose_layer_layout_owned(base, layout)
+            } else {
+                let mut texture = base;
+                let mut stats =
+                    self.paint_draw_refs_assets(&mut texture.rgba, texture.width, texture.height, draws, images);
+                stats.merge(self.paint_layout(&mut texture.rgba, texture.width, texture.height, layout));
+                (texture, stats)
+            };
             let h0 = Instant::now();
             let hash = content_hash_rgba(texture.width, texture.height, &texture.rgba);
             let hash_t = h0.elapsed();
@@ -1748,6 +1746,7 @@ impl TextComposer {
                     base_key,
                     texture: texture.clone(),
                     kind: CachedKind::Layout {
+                        underlay: draws.iter().map(|draw| draw.dedup_key()).collect(),
                         header,
                         prefix: layout_prefix(layout, visible),
                         visible,
@@ -2138,6 +2137,42 @@ mod tests {
             .expect("compose")
         };
 
+        // A plain-text underlay must be painted once, then kept beneath new
+        // glyphs. Editing it at the same script revision must invalidate it.
+        let mut underlay = TextDraw {
+            target: layer.clone(),
+            bytes: b"A".to_vec(),
+            codec: Codec::Cp932,
+            x: 0,
+            y: 0,
+            style: TextStyle::default(),
+            set: 0,
+            bno: None,
+            image: None,
+        };
+        let first = layout_of(&[(b"\x82\xa0", 0)], 1);
+        let mut calls = 0;
+        for (layout, x) in [(&first, 0), (&full, 0), (&full, 20)] {
+            underlay.x = x;
+            let (expected, _) = text.compose_layer_refs_assets(&base, &[&underlay], Some(layout), &BTreeMap::new());
+            let (actual, _) = text
+                .compose_layer_cached_assets(
+                    &layer,
+                    1,
+                    42,
+                    dims,
+                    &[&underlay],
+                    Some(layout),
+                    &BTreeMap::new(),
+                    || {
+                        calls += 1;
+                        Ok(Rc::clone(&base_rc))
+                    },
+                )
+                .unwrap();
+            assert_eq!(actual.unwrap().texture.rgba, expected.unwrap().rgba);
+        }
+        assert_eq!(calls, 2);
         let (out, _stats) = compose(&mut text, &full);
         let full_pixels = out.expect("baked").texture.rgba.clone();
 
@@ -2576,7 +2611,7 @@ mod image_glyph_tests {
             target: Some(layer.clone()),
             origin: (4, 0),
             style: TextStyle::default(),
-            glyphs: Vec::new(),
+            glyphs: Default::default(),
             line_height: 2,
             chars: 0,
             flags_source: yu_gfx::TextFlagsSource::TextFlag,

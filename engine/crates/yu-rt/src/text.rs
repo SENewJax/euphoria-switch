@@ -252,21 +252,41 @@ impl TextState {
 
     #[must_use]
     pub fn text_frame(&self, since: usize) -> TextFrame {
+        let mut frame = TextFrame::default();
+        self.write_frame(&mut frame, since);
+        frame
+    }
+
+    /// Reuse the consumer's buffers. Only glyph steps are append-only within
+    /// a page. A pending text clear or a control byte can change either byte
+    /// stream without advancing the glyph count or changing the page.
+    pub fn update_text_frame(&self, frame: &mut TextFrame) {
+        let same_page = frame.page_clear_seq == self.page_clear_seq && frame.layer_id == self.layer_id;
+        let since = if same_page { frame.total_steps } else { 0 };
+        self.write_frame(frame, since);
+    }
+
+    fn write_frame(&self, frame: &mut TextFrame, since: usize) {
         let since = since.min(self.steps.len());
-        TextFrame {
-            layer_id: self.layer_id.clone(),
-            output_mode: self.output_mode,
-            page_clear_seq: self.page_clear_seq,
-            cursor_x: self.cursor_x,
-            cursor_y: self.cursor_y,
-            click: self.click,
-            bytes: self.bytes.clone(),
-            flags: self.flags.clone(),
-            font: self.font,
-            first_step: since,
-            total_steps: self.steps.len(),
-            steps: self.steps[since..].to_vec(),
+        if frame.layer_id != self.layer_id {
+            frame.layer_id.clone_from(&self.layer_id);
         }
+        if frame.bytes != self.bytes {
+            frame.bytes.clone_from(&self.bytes);
+        }
+        if frame.flags != self.flags {
+            frame.flags.clone_from(&self.flags);
+        }
+        frame.output_mode = self.output_mode;
+        frame.page_clear_seq = self.page_clear_seq;
+        frame.cursor_x = self.cursor_x;
+        frame.cursor_y = self.cursor_y;
+        frame.click = self.click;
+        frame.font = self.font;
+        frame.first_step = since;
+        frame.total_steps = self.steps.len();
+        frame.steps.clear();
+        frame.steps.extend_from_slice(&self.steps[since..]);
     }
 
     pub fn append_text(&mut self, bytes: &[u8]) {
@@ -637,7 +657,7 @@ impl TextState {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct TextFrame {
     pub layer_id: Vec<u8>,
     pub output_mode: u8,
@@ -724,6 +744,44 @@ mod tests {
         let mut t = TextState::default();
         t.set_window(Some((w, h)));
         t
+    }
+
+    #[test]
+    fn text_frame_reuses_storage_without_losing_control_or_page_changes() {
+        let mut state = with_window(640, 480);
+        state.layer_id = b"text".to_vec();
+        state.append_text(b"Hi");
+        state.steps.push(TextStep::PageClear);
+        let mut frame = TextFrame::default();
+        state.update_text_frame(&mut frame);
+        assert_eq!(frame, state.text_frame(0));
+        let storage = (frame.layer_id.as_ptr(), frame.bytes.as_ptr(), frame.flags.as_ptr());
+        state.update_text_frame(&mut frame);
+        assert_eq!(
+            storage,
+            (frame.layer_id.as_ptr(), frame.bytes.as_ptr(), frame.flags.as_ptr())
+        );
+        assert_eq!(frame, state.text_frame(1));
+        state.font.bold = 1;
+        state.cursor_x = 12;
+        state.click = true;
+        state.flags[0] = flag::FULL;
+        state.bytes[1] = b'o';
+        state.update_text_frame(&mut frame);
+        assert_eq!(frame, state.text_frame(1));
+        assert_eq!(frame.flags, state.flags);
+        assert_eq!(frame.bytes, b"Ho");
+        state.clear();
+        state.update_text_frame(&mut frame);
+        assert!(frame.bytes.is_empty() && frame.flags.is_empty());
+        state.layer_id = b"next".to_vec();
+        state.update_text_frame(&mut frame);
+        assert_eq!(frame.steps, [TextStep::PageClear]);
+        state.reset_surface_epoch();
+        state.steps.push(TextStep::PageClear);
+        state.update_text_frame(&mut frame);
+        assert_eq!(frame.first_step, 0);
+        assert_eq!(frame.steps, [TextStep::PageClear]);
     }
 
     #[test]

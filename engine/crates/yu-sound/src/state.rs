@@ -1,6 +1,6 @@
 use std::cell::{RefCell, RefMut};
 use std::collections::BTreeMap;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use yu_log::Diag;
 use yu_rt::value::Value;
@@ -389,8 +389,7 @@ pub struct DecodeStats {
     pub decode_errors: u64,
 }
 
-pub struct SoundState {
-    layers: BTreeMap<Vec<u8>, Layer>,
+struct SoundAssets {
     loader: Box<dyn SoundLoader>,
 
     pcm_cache: BTreeMap<Vec<u8>, std::sync::Arc<Pcm>>,
@@ -401,6 +400,19 @@ pub struct SoundState {
     resolve_cache_hits: u64,
 
     pcm_cache_hits: u64,
+}
+
+#[derive(Default)]
+struct PreparedSound {
+    stream: Option<(Vec<u8>, Result<Box<Stream>, Diag>)>,
+    diags: Vec<Diag>,
+    full_decode: bool,
+    decode_us: u64,
+}
+
+pub struct SoundState {
+    layers: BTreeMap<Vec<u8>, Layer>,
+    assets: Arc<Mutex<SoundAssets>>,
     clock_ms: i64,
 
     external_clock: bool,
@@ -441,12 +453,14 @@ impl SoundState {
         layers.insert(crate::path::SOUND_ROOT.to_vec(), Layer::container());
         Self {
             layers,
-            loader,
-            pcm_cache: BTreeMap::new(),
-            pcm_cache_bytes: 0,
-            resolve_cache: BTreeMap::new(),
-            resolve_cache_hits: 0,
-            pcm_cache_hits: 0,
+            assets: Arc::new(Mutex::new(SoundAssets {
+                loader,
+                pcm_cache: BTreeMap::new(),
+                pcm_cache_bytes: 0,
+                resolve_cache: BTreeMap::new(),
+                resolve_cache_hits: 0,
+                pcm_cache_hits: 0,
+            })),
             clock_ms: 0,
             external_clock: false,
             async_decode: false,
@@ -468,7 +482,7 @@ impl SoundState {
     pub fn set_probe_opus(&mut self, on: bool) {
         self.probe_opus = on;
         if !on {
-            self.resolve_cache.clear();
+            self.assets.lock().unwrap().resolve_cache.clear();
         }
     }
 
@@ -545,7 +559,7 @@ impl SoundState {
     }
 
     pub fn pcm_cache_hits(&self) -> u64 {
-        self.pcm_cache_hits
+        self.assets.lock().unwrap().pcm_cache_hits
     }
 
     pub fn set_frame(&mut self, frame: u64) {
@@ -762,7 +776,34 @@ impl SoundState {
         }
     }
 
+    // The VM remains the sole command producer. The mixer can keep advancing
+    // the existing streams while the next sound is read, probed and decoded.
+    pub(crate) fn apply_shared(state: &Mutex<Self>, cmd: &SoundCommand) {
+        let mut guard = state.lock().unwrap();
+        let Some(file) = cmd.file.as_deref().filter(|_| guard.async_decode) else {
+            return guard.apply_sound(cmd);
+        };
+        let needs_load = crate::path::normalize(&cmd.id).is_some_and(|id| match guard.layers.get(&id.key) {
+            Some(layer) => !can_reuse_stream(layer, file),
+            None => !id.trailing_slash && guard.parent_exists(&id.key),
+        });
+        if !needs_load {
+            return guard.apply_sound(cmd);
+        }
+        let assets = Arc::clone(&guard.assets);
+        let counters = Arc::clone(&guard.stream_counters);
+        let opus = guard.probe_opus;
+        drop(guard);
+        // Release the assets lock before acquiring the mixer lock again.
+        let prepared = assets.lock().unwrap().prepare(file, opus, &counters);
+        state.lock().unwrap().apply_prepared(cmd, Some(prepared));
+    }
+
     pub fn apply_sound(&mut self, cmd: &SoundCommand) {
+        self.apply_prepared(cmd, None);
+    }
+
+    fn apply_prepared(&mut self, cmd: &SoundCommand, prepared: Option<PreparedSound>) {
         let Some(norm) = crate::path::normalize(&cmd.id) else {
             self.report(error::recoverable(
                 code::LAYER_INVALID_ID,
@@ -816,18 +857,46 @@ impl SoundState {
             }
         };
 
-        let same_file_reuse = cmd.file.as_ref().is_some_and(|file| {
-            layer.file_arg == *file
-                && !layer.resolved.is_empty()
-                && layer.meta.is_some()
-                && layer.stream.borrow().is_some()
-        });
         if let Some(file) = &cmd.file {
-            if same_file_reuse {
+            if can_reuse_stream(&layer, file) {
                 reset_for_load(&mut layer);
-            } else if self.load_file(&mut layer, file) == LoadOutcome::NotFound {
-                self.layers.insert(key, layer);
-                return;
+            } else {
+                let prepared = prepared.unwrap_or_else(|| {
+                    self.assets
+                        .lock()
+                        .unwrap()
+                        .prepare(file, self.probe_opus, &self.stream_counters)
+                });
+                for diag in prepared.diags {
+                    self.report(diag);
+                }
+                let Some((resolved, stream)) = prepared.stream else {
+                    if layer.state != PlayState::Stopped {
+                        layer.file_arg.clear();
+                        layer.resolved.clear();
+                        layer.stream.replace(None);
+                        layer.start_ms = 0;
+                        layer.restart_ms = 0;
+                        layer.fade = Fade::none();
+                        layer.state = PlayState::Stopped;
+                    }
+                    self.layers.insert(key, layer);
+                    return;
+                };
+                self.tick_decode_us = self.tick_decode_us.saturating_add(prepared.decode_us);
+                self.full_decodes = self.full_decodes.saturating_add(u64::from(prepared.full_decode));
+                let prev = (layer.meta.clone(), layer.total_ms);
+                reset_for_load(&mut layer);
+                layer.stream.replace(None);
+                layer.file_arg = resolved.clone();
+                layer.resolved = resolved;
+                match stream {
+                    Ok(stream) => install_stream(&mut layer, stream),
+                    Err(diag) => {
+                        fail_load(&mut layer, prev);
+                        self.report(diag);
+                    }
+                }
             }
         }
 
@@ -927,167 +996,6 @@ impl SoundState {
             self.tick_decode_us = self.tick_decode_us.saturating_add(prefetch_stream(&layer, position));
         }
         self.layers.insert(key, layer);
-    }
-
-    fn load_file(&mut self, layer: &mut Layer, file: &[u8]) -> LoadOutcome {
-        let cached = self.resolve_cache.get(file).cloned();
-        let mut found: Option<(Vec<u8>, Vec<u8>)> = None;
-        let mut probed: Option<Vec<Vec<u8>>> = None;
-        let mut probe = false;
-        match cached {
-            Some(Some(name)) => {
-                self.resolve_cache_hits = self.resolve_cache_hits.saturating_add(1);
-                match self.loader.load(&name) {
-                    Ok(Some(bytes)) => found = Some((name, bytes)),
-                    _ => {
-                        self.resolve_cache.remove(file);
-                        probe = true;
-                    }
-                }
-            }
-            Some(None) => {
-                self.resolve_cache_hits = self.resolve_cache_hits.saturating_add(1);
-            }
-            None => probe = true,
-        }
-        if probe {
-            let candidates = load_candidates(file, self.probe_opus);
-            for name in &candidates {
-                match self.loader.load(name) {
-                    Ok(Some(bytes)) => {
-                        found = Some((name.clone(), bytes));
-                        break;
-                    }
-                    Ok(None) => {}
-                    Err(d) => {
-                        self.report(d);
-                    }
-                }
-            }
-
-            if self.resolve_cache.len() >= RESOLVE_CACHE_CAP {
-                self.resolve_cache.clear();
-            }
-            self.resolve_cache
-                .insert(file.to_vec(), found.as_ref().map(|(name, _)| name.clone()));
-            probed = Some(candidates);
-        }
-        let Some((resolved, bytes)) = found else {
-            let candidates = probed.unwrap_or_else(|| load_candidates(file, self.probe_opus));
-
-            if layer.state != PlayState::Stopped {
-                layer.file_arg.clear();
-                layer.resolved.clear();
-                layer.stream.replace(None);
-                layer.start_ms = 0;
-                layer.restart_ms = 0;
-                layer.fade = Fade::none();
-                layer.state = PlayState::Stopped;
-            }
-
-            let tried = candidates
-                .iter()
-                .map(|candidate| display(candidate))
-                .collect::<Vec<_>>()
-                .join(", ");
-            self.report(error::verbose(
-                code::FILE_MISSING,
-                format!("SOUND file not found: {} (tried: {tried})", display(file)),
-            ));
-            return LoadOutcome::NotFound;
-        };
-
-        let prev = (layer.meta.clone(), layer.total_ms);
-
-        reset_for_load(layer);
-        layer.stream.replace(None);
-        layer.file_arg = resolved.clone();
-        layer.resolved = resolved.clone();
-
-        let load_started = std::time::Instant::now();
-        let probe = meta::probe(&resolved, &bytes);
-        match probe {
-            Ok(header) if header.codec == Codec::Ogg && header.is_exact() => {
-                let stream = Stream::ogg(resolved, bytes, &header, Arc::clone(&self.stream_counters));
-
-                self.tick_decode_us = self
-                    .tick_decode_us
-                    .saturating_add(u64::try_from(load_started.elapsed().as_micros()).unwrap_or(u64::MAX));
-                match stream {
-                    Ok(stream) => install_stream(layer, stream),
-                    Err(diag) => {
-                        fail_load(layer, prev);
-                        self.report(diag);
-                    }
-                }
-            }
-            Ok(_) => {
-                self.tick_decode_us = self
-                    .tick_decode_us
-                    .saturating_add(u64::try_from(load_started.elapsed().as_micros()).unwrap_or(u64::MAX));
-
-                self.decode_whole(layer, resolved, bytes, prev);
-            }
-            Err(diag) => {
-                self.tick_decode_us = self
-                    .tick_decode_us
-                    .saturating_add(u64::try_from(load_started.elapsed().as_micros()).unwrap_or(u64::MAX));
-                fail_load(layer, prev);
-                self.report(diag);
-            }
-        }
-        LoadOutcome::Loaded
-    }
-
-    fn decode_whole(&mut self, layer: &mut Layer, key: Vec<u8>, bytes: Vec<u8>, prev: (Option<SoundMeta>, i64)) {
-        if let Some(hit) = self.pcm_cache.get(&key) {
-            let pcm = Arc::clone(hit);
-            self.pcm_cache_hits = self.pcm_cache_hits.saturating_add(1);
-            install_stream(layer, Stream::pcm(key, pcm, Arc::clone(&self.stream_counters)));
-            return;
-        }
-        let started = std::time::Instant::now();
-        match decode(&key, &bytes) {
-            Ok(pcm) => {
-                let us = u64::try_from(started.elapsed().as_micros()).unwrap_or(u64::MAX);
-                self.stream_counters.add_us_direct(us);
-                self.tick_decode_us = self.tick_decode_us.saturating_add(us);
-                self.full_decodes = self.full_decodes.saturating_add(1);
-                let pcm = Arc::new(pcm);
-                self.cache_put(key.clone(), Arc::clone(&pcm));
-                install_stream(layer, Stream::pcm(key, pcm, Arc::clone(&self.stream_counters)));
-            }
-            Err(diag) => {
-                let us = u64::try_from(started.elapsed().as_micros()).unwrap_or(u64::MAX);
-                self.stream_counters.add_us_direct(us);
-                self.tick_decode_us = self.tick_decode_us.saturating_add(us);
-                self.full_decodes = self.full_decodes.saturating_add(1);
-                fail_load(layer, prev);
-                self.report(diag);
-            }
-        }
-    }
-
-    fn cache_put(&mut self, key: Vec<u8>, pcm: Arc<Pcm>) {
-        let bytes_len = pcm.samples.len() * std::mem::size_of::<i16>();
-        if let Some(old) = self.pcm_cache.remove(&key) {
-            self.pcm_cache_bytes = self
-                .pcm_cache_bytes
-                .saturating_sub(old.samples.len() * std::mem::size_of::<i16>());
-        }
-        if bytes_len > PCM_CACHE_CAP {
-            return;
-        }
-        while self.pcm_cache_bytes + bytes_len > PCM_CACHE_CAP {
-            let Some((_, old)) = self.pcm_cache.pop_first() else {
-                break;
-            };
-            self.pcm_cache_bytes = self
-                .pcm_cache_bytes
-                .saturating_sub(old.samples.len() * std::mem::size_of::<i16>());
-        }
-        self.pcm_cache_bytes += bytes_len;
-        self.pcm_cache.insert(key, pcm);
     }
 
     #[must_use]
@@ -1266,11 +1174,124 @@ impl SoundState {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum LoadOutcome {
-    NotFound,
+fn can_reuse_stream(layer: &Layer, file: &[u8]) -> bool {
+    layer.file_arg == file && !layer.resolved.is_empty() && layer.meta.is_some() && layer.stream.borrow().is_some()
+}
 
-    Loaded,
+impl SoundAssets {
+    fn prepare(&mut self, file: &[u8], opus: bool, counters: &Arc<StreamCounters>) -> PreparedSound {
+        let mut out = PreparedSound::default();
+        let cached = self.resolve_cache.get(file).cloned();
+        let mut found: Option<(Vec<u8>, Vec<u8>)> = None;
+        let mut probed: Option<Vec<Vec<u8>>> = None;
+        let mut probe = false;
+        match cached {
+            Some(Some(name)) => {
+                self.resolve_cache_hits = self.resolve_cache_hits.saturating_add(1);
+                if let Some(hit) = self.pcm_cache.get(&name).filter(|_| self.loader.can_reuse_pcm(&name)) {
+                    self.pcm_cache_hits = self.pcm_cache_hits.saturating_add(1);
+                    let stream = Stream::pcm(name.clone(), Arc::clone(hit), Arc::clone(counters));
+                    out.stream = Some((name, Ok(Box::new(stream))));
+                    return out;
+                }
+                match self.loader.load(&name) {
+                    Ok(Some(bytes)) => found = Some((name, bytes)),
+                    _ => {
+                        self.resolve_cache.remove(file);
+                        probe = true;
+                    }
+                }
+            }
+            Some(None) => {
+                self.resolve_cache_hits = self.resolve_cache_hits.saturating_add(1);
+            }
+            None => probe = true,
+        }
+        if probe {
+            let candidates = load_candidates(file, opus);
+            for name in &candidates {
+                match self.loader.load(name) {
+                    Ok(Some(bytes)) => {
+                        found = Some((name.clone(), bytes));
+                        break;
+                    }
+                    Ok(None) => {}
+                    Err(d) => {
+                        out.diags.push(d);
+                    }
+                }
+            }
+
+            if self.resolve_cache.len() >= RESOLVE_CACHE_CAP {
+                self.resolve_cache.clear();
+            }
+            self.resolve_cache
+                .insert(file.to_vec(), found.as_ref().map(|(name, _)| name.clone()));
+            probed = Some(candidates);
+        }
+        let Some((resolved, bytes)) = found else {
+            let candidates = probed.unwrap_or_else(|| load_candidates(file, opus));
+
+            let tried = candidates
+                .iter()
+                .map(|candidate| display(candidate))
+                .collect::<Vec<_>>()
+                .join(", ");
+            out.diags.push(error::verbose(
+                code::FILE_MISSING,
+                format!("SOUND file not found: {} (tried: {tried})", display(file)),
+            ));
+            return out;
+        };
+        let started = std::time::Instant::now();
+        let stream = match meta::probe(&resolved, &bytes) {
+            Ok(header) if header.codec == Codec::Ogg && header.is_exact() => {
+                Stream::ogg(resolved.clone(), bytes, &header, Arc::clone(counters))
+            }
+            Ok(_) => {
+                if let Some(hit) = self.pcm_cache.get(&resolved) {
+                    self.pcm_cache_hits = self.pcm_cache_hits.saturating_add(1);
+                    Ok(Stream::pcm(resolved.clone(), Arc::clone(hit), Arc::clone(counters)))
+                } else {
+                    let start = std::time::Instant::now();
+                    let result = decode(&resolved, &bytes);
+                    counters.add_us_direct(u64::try_from(start.elapsed().as_micros()).unwrap_or(u64::MAX));
+                    out.full_decode = true;
+                    result.map(|pcm| {
+                        let pcm = Arc::new(pcm);
+                        self.cache_put(resolved.clone(), Arc::clone(&pcm));
+                        Stream::pcm(resolved.clone(), pcm, Arc::clone(counters))
+                    })
+                }
+            }
+            Err(diag) => Err(diag),
+        };
+        out.decode_us = u64::try_from(started.elapsed().as_micros()).unwrap_or(u64::MAX);
+        out.stream = Some((resolved, stream.map(Box::new)));
+        out
+    }
+
+    fn cache_put(&mut self, key: Vec<u8>, pcm: Arc<Pcm>) {
+        let bytes_len = pcm.samples.len() * std::mem::size_of::<i16>();
+        if let Some(old) = self.pcm_cache.remove(&key) {
+            self.pcm_cache_bytes = self
+                .pcm_cache_bytes
+                .saturating_sub(old.samples.len() * std::mem::size_of::<i16>());
+        }
+        if bytes_len > PCM_CACHE_CAP {
+            return;
+        }
+        while self.pcm_cache_bytes + bytes_len > PCM_CACHE_CAP {
+            let Some((_, old)) = self.pcm_cache.pop_first() else {
+                break;
+            };
+            self.pcm_cache_bytes = self
+                .pcm_cache_bytes
+                .saturating_sub(old.samples.len() * std::mem::size_of::<i16>());
+        }
+        self.pcm_cache_bytes += bytes_len;
+        self.pcm_cache.insert(key, pcm);
+    }
 }
 
 fn release_layer(layers: &mut BTreeMap<Vec<u8>, Layer>, key: &[u8]) {
@@ -1300,7 +1321,7 @@ fn reset_for_load(layer: &mut Layer) {
     layer.fade = Fade::none();
 }
 
-fn install_stream(layer: &mut Layer, stream: Stream) {
+fn install_stream(layer: &mut Layer, stream: Box<Stream>) {
     layer.meta = Some(SoundMeta {
         file_type: match stream.codec() {
             Codec::Ogg => FileType::Ogg,
@@ -1315,7 +1336,7 @@ fn install_stream(layer: &mut Layer, stream: Stream) {
     layer.end_ms = layer.total_ms;
     layer.set_position(0);
     layer.state = PlayState::Loaded;
-    layer.stream.replace(Some(Box::new(stream)));
+    layer.stream.replace(Some(stream));
 }
 
 fn fail_load(layer: &mut Layer, prev: (Option<SoundMeta>, i64)) {
@@ -1615,6 +1636,72 @@ fn display(bytes: &[u8]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn async_sound_reads_outside_mixer_lock_and_reuses_pcm() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        struct CheckedLoader {
+            state: std::sync::Weak<Mutex<SoundState>>,
+            reads: Arc<AtomicUsize>,
+        }
+        impl SoundLoader for CheckedLoader {
+            fn can_reuse_pcm(&self, name: &[u8]) -> bool {
+                name == b"click.wav"
+            }
+
+            fn load(&self, name: &[u8]) -> Result<Option<Vec<u8>>, Diag> {
+                let state = self.state.upgrade().unwrap();
+                let _guard = state.try_lock().expect("mixer blocked during I/O");
+                self.reads.fetch_add(1, Ordering::Relaxed);
+                if name != b"click.wav" {
+                    return Ok(None);
+                }
+                let mut data = std::io::Cursor::new(Vec::new());
+                let mut wav = hound::WavWriter::new(
+                    &mut data,
+                    hound::WavSpec {
+                        channels: 1,
+                        sample_rate: 8_000,
+                        bits_per_sample: 16,
+                        sample_format: hound::SampleFormat::Int,
+                    },
+                )
+                .unwrap();
+                for _ in 0..80 {
+                    wav.write_sample(100i16).unwrap();
+                }
+                wav.finalize().unwrap();
+                Ok(Some(data.into_inner()))
+            }
+        }
+        let reads = Arc::new(AtomicUsize::new(0));
+        let sound = Arc::new_cyclic(|state| {
+            let mut sound = SoundState::new(Box::new(CheckedLoader {
+                state: state.clone(),
+                reads: Arc::clone(&reads),
+            }));
+            sound.set_async_decode(true);
+            Mutex::new(sound)
+        });
+        let mut cmd = SoundCommand {
+            file: Some(b"click.wav".to_vec()),
+            ..Default::default()
+        };
+        for id in ["A", "A", "B"] {
+            cmd.id = id.as_bytes().to_vec();
+            SoundState::apply_shared(&sound, &cmd);
+        }
+        assert_eq!(reads.load(Ordering::Relaxed), 1);
+        let mut guard = sound.lock().unwrap();
+        assert_eq!(guard.pcm_cache_hits(), 1);
+        assert_eq!(guard.take_decode_stats().full_decodes, 1);
+        assert!(guard.diags().is_empty());
+        drop(guard);
+        cmd.file = Some(b"missing.wav".to_vec());
+        SoundState::apply_shared(&sound, &cmd);
+        assert_eq!(reads.load(Ordering::Relaxed), 2);
+        assert_eq!(sound.lock().unwrap().diags().last().unwrap().code, code::FILE_MISSING);
+    }
 
     #[test]
     fn query_field_order_is_an_inverse_mapping() {

@@ -174,6 +174,12 @@ pub trait TaskExecutor {
 
     fn sync_task_view(&mut self, _view: Vec<TaskView>) {}
 
+    /// The VM can refresh its snapshot in place. Keep the owned view callback
+    /// for executors that retain or inspect complete scheduler snapshots.
+    fn sync_task_nodes(&mut self, nodes: &[TaskNode], pending: &[TaskNode]) {
+        self.sync_task_view(view_of(nodes, pending));
+    }
+
     fn drain_effects(&mut self) -> Vec<Effect> {
         Vec::new()
     }
@@ -481,7 +487,7 @@ fn pump_node(
     let seq = nodes[cur].seq;
 
     if ctx.view_dirty {
-        exec.sync_task_view(view_of(nodes, &ctx.pending));
+        exec.sync_task_nodes(nodes, &ctx.pending);
         ctx.view_dirty = false;
     }
     loop {
@@ -550,7 +556,7 @@ fn pump_node(
             }
         }
         if chain_changed {
-            exec.sync_task_view(view_of(nodes, &ctx.pending));
+            exec.sync_task_nodes(nodes, &ctx.pending);
             ctx.view_dirty = false;
         }
         if finished {

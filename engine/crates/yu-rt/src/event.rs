@@ -432,6 +432,11 @@ impl fmt::Debug for MovieHostFactory {
 pub trait MovieHost {
     fn open(&mut self, file: &[u8], bytes: &[u8]) -> Result<(), Diag>;
 
+    /// Pass ownership to decoders which need the stream for the lifetime of playback.
+    fn open_owned(&mut self, file: &[u8], bytes: Vec<u8>) -> Result<(), Diag> {
+        self.open(file, &bytes)
+    }
+
     fn set_playing(&mut self, playing: bool) -> Result<(), Diag>;
 
     fn set_volume(&mut self, volume: i64);

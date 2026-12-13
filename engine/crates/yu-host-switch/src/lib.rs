@@ -253,6 +253,10 @@ pub fn run() -> Result<(), String> {
         } else {
             std::time::Duration::ZERO
         };
+        let batch = engine
+            .wgpu_renderer()
+            .ok_or_else(|| "wgpu renderer is unavailable".to_string())?
+            .begin_presentation();
         let frame = engine.tick_realtime().map_err(|error| error.to_string())?;
         let after_engine = if profile {
             start.elapsed()
@@ -261,7 +265,7 @@ pub fn run() -> Result<(), String> {
         };
         let cursor = display.cursor_position();
         let hand = cursor::pointer_is_hand(engine.last_frame(), cursor);
-        let gpu = presenter.present(&engine, cursor, hand, refresh, profile)?;
+        let gpu = presenter.present(&engine, batch, cursor, hand, refresh, profile)?;
         let end = std::time::Instant::now();
         let delay = pacer.delay(start, end, presenter.fifo(), gpu.submitted);
         if delay.is_zero() {

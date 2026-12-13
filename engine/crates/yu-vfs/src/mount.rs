@@ -46,12 +46,14 @@ impl Mount {
         let key = LookupKey::new(raw, self.codec)?;
         DataSource::list(self, &key)
     }
-}
 
-impl DataSource for Mount {
-    fn open(&self, path: &LookupKey) -> Result<Vec<u8>, Diag> {
+    fn read_from_layers(
+        &self,
+        path: &LookupKey,
+        read: impl Fn(&dyn DataSource) -> Result<Vec<u8>, Diag>,
+    ) -> Result<Vec<u8>, Diag> {
         for source in self.sources.iter().rev() {
-            match source.open(path) {
+            match read(source.as_ref()) {
                 Ok(bytes) => return Ok(bytes),
                 Err(diag) if diag.is_missing() => continue,
                 Err(diag) => return Err(diag),
@@ -59,9 +61,27 @@ impl DataSource for Mount {
         }
         Err(missing(path, self.source_name()))
     }
+}
+
+impl DataSource for Mount {
+    fn open(&self, path: &LookupKey) -> Result<Vec<u8>, Diag> {
+        self.read_from_layers(path, |source| source.open(path))
+    }
+
+    fn open_prefix(&self, path: &LookupKey, max: usize) -> Result<Vec<u8>, Diag> {
+        self.read_from_layers(path, |source| source.open_prefix(path, max))
+    }
 
     fn exists(&self, path: &LookupKey) -> bool {
         self.sources.iter().rev().any(|s| s.exists(path))
+    }
+
+    fn is_packed(&self, path: &LookupKey) -> bool {
+        self.sources
+            .iter()
+            .rev()
+            .find(|s| s.exists(path))
+            .is_some_and(|s| s.is_packed(path))
     }
 
     fn list(&self, path: &LookupKey) -> Result<Vec<Entry>, Diag> {
@@ -145,6 +165,40 @@ mod tests {
         let diag = mount.open_path(b"nope.txt").unwrap_err();
         assert_eq!(diag.code, yu_log::code::vfs::MISSING);
         assert!(!mount.exists_path(b"nope.txt"));
+    }
+
+    #[test]
+    fn prefix_delegates_and_only_falls_through_missing_layers() {
+        struct Probe;
+        impl DataSource for Probe {
+            fn open(&self, _: &LookupKey) -> Result<Vec<u8>, Diag> {
+                panic!("a probe must not request the entire file")
+            }
+            fn open_prefix(&self, path: &LookupKey, max: usize) -> Result<Vec<u8>, Diag> {
+                match path.as_bytes() {
+                    b"bad" => Err(not_dir(path, self.source_name())),
+                    b"head" => Ok(b"upper"[..max].to_vec()),
+                    _ => Err(missing(path, self.source_name())),
+                }
+            }
+            fn exists(&self, _: &LookupKey) -> bool {
+                false
+            }
+            fn list(&self, _: &LookupKey) -> Result<Vec<Entry>, Diag> {
+                Ok(Vec::new())
+            }
+            fn source_name(&self) -> &str {
+                "probe"
+            }
+        }
+        let mut m = Mount::new(Codec::Cp932);
+        m.push(mem(&[(b"bad", b"lower"), (b"head", b"lower"), (b"other", b"lower")]));
+        m.push(Box::new(Probe));
+        let read = |path| m.open_prefix(&LookupKey::new(path, Codec::Cp932).unwrap(), 3);
+        assert_eq!(read(b"head").unwrap(), b"upp");
+        assert_eq!(read(b"other").unwrap(), b"low");
+        assert_eq!(read(b"bad").unwrap_err().code, yu_log::code::vfs::NOT_DIR);
+        assert!(read(b"absent").unwrap_err().is_missing());
     }
 
     #[test]

@@ -76,9 +76,8 @@ pub struct TranslationTable {
     scenario_files: FxHashSet<String>,
     calls: FxHashMap<(u32, u32), Vec<CallArg>>,
 
-    literals: FxHashMap<(u32, u32, u16), Vec<LiteralSegment>>,
-
-    literal_sites: FxHashSet<(u32, u32)>,
+    literals: FxHashMap<(u32, u32), Vec<(u16, Vec<LiteralSegment>)>>,
+    literal_windows: usize,
     stats: TranslationStats,
 }
 
@@ -105,7 +104,7 @@ impl TranslationTable {
 
     #[must_use]
     pub fn literal_count(&self) -> usize {
-        self.literals.len()
+        self.literal_windows
     }
 
     pub fn insert_word(&mut self, script_id: u32, pc: u32, bytes: Vec<u8>) {
@@ -139,8 +138,13 @@ impl TranslationTable {
         if bytes.is_empty() {
             return;
         }
-        self.literal_sites.insert((script_id, pc));
-        let entries = self.literals.entry((script_id, pc, window)).or_default();
+        let windows = self.literals.entry((script_id, pc)).or_default();
+        let index = windows.binary_search_by_key(&window, |(i, _)| *i).unwrap_or_else(|i| {
+            windows.insert(i, (window, Vec::new()));
+            self.literal_windows += 1;
+            i
+        });
+        let entries = &mut windows[index].1;
         if let Some(existing) = entries.iter_mut().find(|entry| entry.segment == segment) {
             existing.bytes = bytes;
         } else {
@@ -151,23 +155,25 @@ impl TranslationTable {
 
     #[must_use]
     pub fn literals_for(&self, script_id: u32, pc: u32) -> Vec<(u16, Vec<LiteralSegment>)> {
-        if !self.literal_sites.contains(&(script_id, pc)) {
-            return Vec::new();
-        }
+        self.literal_slice(script_id, pc).to_vec()
+    }
+
+    pub(crate) fn literal_slice(&self, script_id: u32, pc: u32) -> &[(u16, Vec<LiteralSegment>)] {
         self.literals
-            .iter()
-            .filter(|((sid, at, _), _)| *sid == script_id && *at == pc)
-            .map(|((_, _, window), entries)| (*window, entries.clone()))
-            .collect()
+            .get(&(script_id, pc))
+            .map(Vec::as_slice)
+            .unwrap_or_default()
     }
 
     pub fn lookup_literals(&mut self, script_id: u32, pc: u32, window: u16) -> Option<Vec<LiteralSegment>> {
-        self.literals.get(&(script_id, pc, window)).cloned()
+        let windows = self.literal_slice(script_id, pc);
+        let i = windows.binary_search_by_key(&window, |(i, _)| *i).ok()?;
+        Some(windows[i].1.clone())
     }
 
     #[must_use]
     pub fn has_literals(&self, script_id: u32, pc: u32) -> bool {
-        self.literal_sites.contains(&(script_id, pc))
+        self.literals.contains_key(&(script_id, pc))
     }
 
     #[must_use]
@@ -254,6 +260,26 @@ mod tests {
         assert_eq!(normalize_scenario_path("scenario\\Foo.TXT"), "scenario/foo.txt");
         assert_eq!(normalize_scenario_path("./scenario/foo.txt"), "scenario/foo.txt");
         assert_eq!(normalize_scenario_path("/scenario/foo.txt"), "scenario/foo.txt");
+    }
+
+    #[test]
+    fn literals_are_indexed_by_site_window_and_segment() {
+        let mut t = TranslationTable::default();
+        t.insert_literal(5, 6, 1, 1, b"a".to_vec());
+        t.insert_literal(5, 6, 1, 0, b"b".to_vec());
+        t.insert_literal(5, 6, 0, 0, b"c".to_vec());
+        t.insert_literal(5, 6, 1, 0, b"d".to_vec());
+        t.insert_literal(5, 7, 1, 0, b"e".to_vec());
+        t.insert_literal(6, 6, 1, 0, vec![]);
+        assert_eq!(t.literal_count(), 3);
+        assert!(!t.has_literals(6, 6));
+        assert!(t.lookup_literals(5, 7, 0).is_none());
+        assert_eq!(t.lookup_literals(5, 7, 1).unwrap()[0].bytes, b"e");
+        let windows = t.literal_slice(5, 6);
+        assert_eq!(windows.len(), 2);
+        assert_eq!(windows[0].1[0].bytes, b"c");
+        assert_eq!(windows[1].1[0].bytes, b"d");
+        assert_eq!(windows[1].1[1].bytes, b"a");
     }
 
     #[test]

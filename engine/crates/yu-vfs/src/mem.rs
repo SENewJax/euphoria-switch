@@ -47,9 +47,13 @@ impl MemSource {
 
 impl DataSource for MemSource {
     fn open(&self, path: &LookupKey) -> Result<Vec<u8>, Diag> {
+        self.open_prefix(path, usize::MAX)
+    }
+
+    fn open_prefix(&self, path: &LookupKey, max: usize) -> Result<Vec<u8>, Diag> {
         self.files
             .get(path)
-            .cloned()
+            .map(|bytes| bytes[..bytes.len().min(max)].to_vec())
             .ok_or_else(|| missing(path, self.source_name()))
     }
     fn exists(&self, path: &LookupKey) -> bool {
@@ -98,6 +102,13 @@ impl SharedMem {
 }
 
 impl DataSource for SharedMem {
+    fn open_prefix(&self, path: &LookupKey, max: usize) -> Result<Vec<u8>, Diag> {
+        self.inner
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .open_prefix(path, max)
+    }
+
     fn open(&self, path: &LookupKey) -> Result<Vec<u8>, Diag> {
         self.inner
             .lock()

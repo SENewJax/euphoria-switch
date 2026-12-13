@@ -1,6 +1,8 @@
+use std::collections::BTreeMap;
 use std::fs::File;
 use std::io::Read;
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
 
 use yu_vfs::{ChecksumPolicy, Codec, DataSource, DirSource, Mount, YpfSource};
 
@@ -94,6 +96,7 @@ pub struct Project {
     data_root: PathBuf,
 
     packs: PackSet,
+    pack_sources: Arc<Mutex<BTreeMap<PathBuf, Arc<YpfSource>>>>,
 
     loose: Option<PathBuf>,
 
@@ -265,6 +268,7 @@ impl Project {
             },
             data_root: data_root.to_path_buf(),
             packs,
+            pack_sources: Default::default(),
             loose,
             resources,
             patch_root: None,
@@ -281,6 +285,12 @@ impl Project {
 
     pub fn set_checksum_policy(&mut self, policy: ChecksumPolicy) {
         self.checksum_policy = policy;
+    }
+
+    pub(crate) fn reset_pack_sources(&mut self) {
+        // A restarted VM must reread the index even on filesystems without
+        // modification times. Do not invalidate another live project clone.
+        self.pack_sources = Default::default();
     }
 
     pub fn root(&self) -> &Path {
@@ -364,11 +374,22 @@ impl Project {
     }
 
     fn push_packs(&self, mount: &mut Mount) -> Result<(), Failure> {
-        for path in &self.packs.base {
-            mount.push(Box::new(open_ypf(path, self.checksum_policy)?));
-        }
-        for path in &self.packs.updates {
-            mount.push(Box::new(open_ypf(path, self.checksum_policy)?));
+        // VM, renderer, sampler, captures and audio mount the same archive set.
+        // Share the parsed directory, but still rebuild the loose/overlay layers.
+        let mut cache = self.pack_sources.lock().unwrap_or_else(|e| e.into_inner());
+        for path in self.packs.base.iter().chain(&self.packs.updates) {
+            let cached = cache.get(path).filter(|source| {
+                source.checksum_policy() == self.checksum_policy
+                    && path.metadata().is_ok_and(|meta| source.matches_file(&meta))
+            });
+            let source = if let Some(source) = cached {
+                Arc::clone(source)
+            } else {
+                let source = Arc::new(open_ypf(path, self.checksum_policy)?);
+                cache.insert(path.clone(), Arc::clone(&source));
+                source
+            };
+            mount.push(Box::new(source));
         }
         Ok(())
     }
@@ -734,6 +755,33 @@ mod tests {
     }
 
     #[test]
+    fn mounted_archives_share_index_but_preserve_overlays() {
+        let root = temp_root("shared-archive");
+        let path = root.join("data.ypf");
+        write_pack(&path, &[(b"a.txt".as_slice(), b"base")]);
+        let mut project = Project::discover(&root, None).unwrap();
+        let first = project.open_source().unwrap();
+        let shared = Arc::clone(&project.pack_sources.lock().unwrap()[&path]);
+        let before = Arc::strong_count(&shared);
+        let other = project.mount().unwrap();
+        assert_eq!(Arc::strong_count(&shared), before + 1);
+        let key = LookupKey::new(b"a.txt", CODEC).unwrap();
+        assert!(first.is_packed(&key));
+        assert_eq!(first.open_prefix(&key, 2).unwrap(), b"ba");
+        project.overlay().insert(b"a.txt", b"override".to_vec()).unwrap();
+        assert!(!other.is_packed(&key));
+        assert_eq!(first.open_prefix(&key, 3).unwrap(), b"ove");
+        assert_eq!(other.open(&key).unwrap(), b"override");
+        project.reset_pack_sources();
+        let fresh = project.open_source().unwrap();
+        assert!(!Arc::ptr_eq(&project.pack_sources.lock().unwrap()[&path], &shared));
+        assert_eq!(fresh.open(&key).unwrap(), b"override");
+        drop(fresh);
+        drop((other, shared, first, project));
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
     fn project_checksum_policy_flows_into_open_source() {
         let root = temp_root("checksum-policy");
         write_pack_ex(&root.join("data.ypf"), &[(b"a.txt".as_slice(), b"patched")], true);
@@ -744,10 +792,21 @@ mod tests {
         let source = project.open_source().unwrap();
         let diag = source.open(&LookupKey::new(b"a.txt", CODEC).unwrap()).unwrap_err();
         assert_eq!(diag.code, vfs::YPF_CHECKSUM);
+        assert_eq!(
+            source
+                .open_prefix(&LookupKey::new(b"a.txt", CODEC).unwrap(), 2)
+                .unwrap_err()
+                .code,
+            vfs::YPF_CHECKSUM
+        );
 
         project.set_checksum_policy(ChecksumPolicy::Loose);
-        let source = project.open_source().unwrap();
-        assert_eq!(lookup(source.as_ref(), b"a.txt"), b"patched");
+        let loose = project.open_source().unwrap();
+        assert_eq!(lookup(loose.as_ref(), b"a.txt"), b"patched");
+        assert_eq!(
+            source.open(&LookupKey::new(b"a.txt", CODEC).unwrap()).unwrap_err().code,
+            vfs::YPF_CHECKSUM
+        );
         std::fs::remove_dir_all(&root).ok();
     }
 
@@ -763,8 +822,14 @@ mod tests {
         std::fs::write(root.join("data/ysbin/a.ybn"), b"script").unwrap();
 
         let mut project = Project::discover(&root, None).unwrap();
+        let loose = project.open_source().unwrap();
         project.set_source_order(SourceOrder::PackFirst);
         let source = project.open_source().unwrap();
+        let key = LookupKey::new(b"shared.txt", CODEC).unwrap();
+        assert!(!loose.is_packed(&key));
+        assert!(source.is_packed(&key));
+        assert_eq!(loose.open_prefix(&key, 3).unwrap(), b"loo");
+        assert_eq!(source.open_prefix(&key, 3).unwrap(), b"pac");
         assert_eq!(lookup(source.as_ref(), b"shared.txt"), b"pack");
         assert_eq!(lookup(source.as_ref(), b"pack-only.txt"), b"pack");
         assert_eq!(lookup(source.as_ref(), b"ysbin/a.ybn"), b"script");

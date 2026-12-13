@@ -73,7 +73,7 @@ impl SoundHostTrait for SoundHost {
                                 _ => {}
                             }
                         }
-                        self.state.lock().unwrap().apply_sound(&cmd);
+                        SoundState::apply_shared(&self.state, &cmd);
                     }
                     "SOUNDEND" => {
                         let id = args

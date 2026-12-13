@@ -162,7 +162,7 @@ pub struct TextRun {
     pub frame: u64,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct TextGlyph {
     pub bytes: smallvec::SmallVec<[u8; 4]>,
 
@@ -184,6 +184,79 @@ pub struct TextGlyph {
     pub bno: u8,
 }
 
+// Frames and save snapshots share sealed pages. Extending a visible line only
+// copies the partial page. The prefix fingerprints cover position and style as
+// well as bytes; a replay using the same script revision can still change any of them.
+const GLYPHS_PER_PAGE: usize = 32;
+type GlyphPage = std::sync::Arc<Vec<(TextGlyph, u64)>>;
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct TextGlyphs(std::sync::Arc<Vec<GlyphPage>>);
+
+impl TextGlyphs {
+    pub fn len(&self) -> usize {
+        self.0
+            .last()
+            .map_or(0, |tail| (self.0.len() - 1) * GLYPHS_PER_PAGE + tail.len())
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
+    pub fn clear(&mut self) {
+        *self = Self::default();
+    }
+
+    pub fn prefix_hash(&self, len: usize) -> u64 {
+        if len == 0 {
+            return 0;
+        }
+        let i = len - 1;
+        self.0[i / GLYPHS_PER_PAGE][i % GLYPHS_PER_PAGE].1
+    }
+
+    pub fn push(&mut self, glyph: TextGlyph) {
+        use std::hash::{Hash, Hasher};
+        use std::sync::Arc;
+        let mut h = rustc_hash::FxHasher::default();
+        self.prefix_hash(self.len()).hash(&mut h);
+        glyph.hash(&mut h);
+        let pages = Arc::make_mut(&mut self.0);
+        if pages.last().is_none_or(|page| page.len() == GLYPHS_PER_PAGE) {
+            pages.push(Arc::new(Vec::with_capacity(GLYPHS_PER_PAGE)));
+        }
+        Arc::make_mut(pages.last_mut().unwrap()).push((glyph, h.finish()));
+    }
+
+    pub fn iter(&self) -> impl ExactSizeIterator<Item = &TextGlyph> + DoubleEndedIterator {
+        (0..self.len()).map(|index| &self[index])
+    }
+}
+
+impl std::ops::Index<usize> for TextGlyphs {
+    type Output = TextGlyph;
+    fn index(&self, index: usize) -> &Self::Output {
+        &self.0[index / GLYPHS_PER_PAGE][index % GLYPHS_PER_PAGE].0
+    }
+}
+
+impl FromIterator<TextGlyph> for TextGlyphs {
+    fn from_iter<I: IntoIterator<Item = TextGlyph>>(iter: I) -> Self {
+        let mut result = Self::default();
+        for glyph in iter {
+            result.push(glyph);
+        }
+        result
+    }
+}
+
+impl From<Vec<TextGlyph>> for TextGlyphs {
+    fn from(value: Vec<TextGlyph>) -> Self {
+        value.into_iter().collect()
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct TextLayoutFrame {
     pub target: Option<LayerId>,
@@ -192,7 +265,7 @@ pub struct TextLayoutFrame {
 
     pub style: TextStyle,
 
-    pub glyphs: Vec<TextGlyph>,
+    pub glyphs: TextGlyphs,
 
     pub line_height: i64,
 
@@ -327,6 +400,37 @@ pub const MAX_TEXT_DRAWS_PER_LAYER: usize = 16_384;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn glyph_snapshots_share_completed_pages_and_keep_their_own_prefixes() {
+        let make = |x| TextGlyph {
+            bytes: b"A".as_slice().into(),
+            codec: yu_format::Codec::Cp932,
+            full: false,
+            x,
+            y: 0,
+            width: 8,
+            height: 12,
+            style: Default::default(),
+            draw_mode: 0,
+            bno: 0,
+        };
+        let mut glyphs: TextGlyphs = (0..45).map(make).collect();
+        let frozen = glyphs.clone();
+        glyphs.push(make(45));
+        assert_eq!(frozen.len(), 45);
+        assert_eq!(frozen.prefix_hash(45), glyphs.prefix_hash(45));
+        assert!(std::sync::Arc::ptr_eq(&frozen.0[0], &glyphs.0[0]));
+        assert!(!std::sync::Arc::ptr_eq(&frozen.0[1], &glyphs.0[1]));
+        let mut edited = frozen.clone();
+        let mut tail = make(45);
+        tail.style.bold = true;
+        edited.push(tail);
+        assert_ne!(edited.prefix_hash(46), glyphs.prefix_hash(46));
+        glyphs.clear();
+        assert_eq!(frozen.iter().skip(32).next().unwrap().x, 32);
+        assert!(glyphs.is_empty());
+    }
 
     fn style() -> TextStyle {
         TextStyle {

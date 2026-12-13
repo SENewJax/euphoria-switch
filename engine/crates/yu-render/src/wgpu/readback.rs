@@ -62,7 +62,7 @@ impl ReadbackCache {
         height: u32,
         padded_row: u64,
     ) -> Result<(), Diag> {
-        Self::record_copy_region(encoder, texture, buffer, 0, 0, width, height, padded_row)
+        Self::record_copy_region(encoder, texture, buffer, 0, 0, width, height, padded_row, 0)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -75,6 +75,7 @@ impl ReadbackCache {
         width: u32,
         height: u32,
         padded_row: u64,
+        offset: u64,
     ) -> Result<(), Diag> {
         encoder.copy_texture_to_buffer(
             wgpu::TexelCopyTextureInfo {
@@ -90,7 +91,7 @@ impl ReadbackCache {
             wgpu::TexelCopyBufferInfo {
                 buffer,
                 layout: wgpu::TexelCopyBufferLayout {
-                    offset: 0,
+                    offset,
                     bytes_per_row: Some(u32::try_from(padded_row).map_err(|_| {
                         Diag::fatal(code::READBACK, Boundary::Platform).with_detail("readback row stride exceeds u32")
                     })?),
@@ -118,8 +119,39 @@ impl ReadbackCache {
             return Err(Diag::fatal(code::READBACK, Boundary::Platform)
                 .with_detail(format!("region readback size is {width}x{height}")));
         }
-        let (padded_row, size) = Self::row_layout(width, height)?;
+        let region = Region {
+            x: origin.0,
+            y: origin.1,
+            width,
+            height,
+        };
+        let mut rgba = Vec::new();
+        Self::read_regions(ctx, texture, &[region], |_, data, stride| {
+            rgba.reserve(width as usize * 4 * height as usize);
+            for line in data.chunks_exact(stride) {
+                rgba.extend_from_slice(&line[..width as usize * 4]);
+            }
+        })?;
+        Ok(Surface { width, height, rgba })
+    }
 
+    // Regions share one staging buffer and a single submit/map/wait. Padded
+    // row sizes also keep all subsequent buffer offsets copy-aligned.
+    fn read_regions(
+        ctx: &GpuContext,
+        texture: &wgpu::Texture,
+        regions: &[Region],
+        mut consume: impl FnMut(usize, &[u8], usize),
+    ) -> Result<(), Diag> {
+        let mut size = 0u64;
+        let mut layouts = Vec::with_capacity(regions.len());
+        for region in regions {
+            let (row, len) = Self::row_layout(region.width, region.height)?;
+            layouts.push((size, row, len));
+            size = size.checked_add(len).ok_or_else(|| {
+                Diag::fatal(code::READBACK, Boundary::Platform).with_detail("region batch size overflow")
+            })?;
+        }
         let buffer = ctx.checked_oom(&format!("region readback {size}B"), || {
             ctx.device.create_buffer(&wgpu::BufferDescriptor {
                 label: Some("yu-backend-wgpu region readback"),
@@ -131,16 +163,19 @@ impl ReadbackCache {
         let mut encoder = ctx.device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
             label: Some("yu-backend-wgpu region readback"),
         });
-        Self::record_copy_region(
-            &mut encoder,
-            texture,
-            &buffer,
-            origin.0,
-            origin.1,
-            width,
-            height,
-            padded_row,
-        )?;
+        for (region, &(offset, row, _)) in regions.iter().zip(&layouts) {
+            Self::record_copy_region(
+                &mut encoder,
+                texture,
+                &buffer,
+                region.x,
+                region.y,
+                region.width,
+                region.height,
+                row,
+                offset,
+            )?;
+        }
         ctx.queue.submit(std::iter::once(encoder.finish()));
         {
             let slice = buffer.slice(..);
@@ -162,23 +197,18 @@ impl ReadbackCache {
                         .with_detail(format!("region readback buffer map failed: {err}"))
                 })?;
         }
-        let mut rgba = Vec::with_capacity((u64::from(width) * 4 * u64::from(height)) as usize);
         {
             let slice = buffer.slice(..);
             let mapped = slice.get_mapped_range().map_err(|error| {
-                Diag::fatal(code::TARGET, yu_log::Boundary::Platform)
+                Diag::fatal(code::TARGET, Boundary::Platform)
                     .with_detail(format!("readback buffer map failed: {error}"))
             })?;
-            let unpadded_row = u64::from(width) * 4;
-            for row in 0..height as usize {
-                let start = row * padded_row as usize;
-                let end = start + unpadded_row as usize;
-                rgba.extend_from_slice(&mapped[start..end]);
+            for (i, &(offset, stride, len)) in layouts.iter().enumerate() {
+                consume(i, &mapped[offset as usize..(offset + len) as usize], stride as usize);
             }
-            drop(mapped);
         }
         buffer.unmap();
-        Ok(Surface { width, height, rgba })
+        Ok(())
     }
 
     pub fn read(
@@ -368,127 +398,158 @@ pub fn trim_bounds(
     height: u32,
     mask: i64,
 ) -> Result<Option<(u32, u32, u32, u32)>, Diag> {
-    trim_bounds_with(width, height, mask, |x, y, w, h| {
-        read_region_now_cached(ctx, texture, (x, y), w, h)
+    trim_bounds_with(width, height, mask, |regions, edges| {
+        let mut hits = [None; 4];
+        // Use a single full read when even one band covers the entire texture.
+        if let Some(all) = regions.iter().find(|r| r.width == width && r.height == height) {
+            ReadbackCache::read_regions(ctx, texture, std::slice::from_ref(all), |_, data, stride| {
+                for &edge in edges {
+                    hits[edge] = all.find_alpha(edge, data, stride);
+                }
+            })?;
+        } else {
+            // Do not turn a very large transparent texture into a single
+            // oversized staging allocation. Normal 720p batches fit at once.
+            let mut from = 0;
+            while from < regions.len() {
+                let mut bytes = 0;
+                let mut to = from;
+                for r in &regions[from..] {
+                    let size = ReadbackCache::row_layout(r.width, r.height)?.1;
+                    if to != from && bytes + size > 16 * 1024 * 1024 {
+                        break;
+                    }
+                    bytes += size;
+                    to += 1;
+                }
+                ReadbackCache::read_regions(ctx, texture, &regions[from..to], |i, data, stride| {
+                    let edge = edges[from + i];
+                    hits[edge] = regions[from + i].find_alpha(edge, data, stride);
+                })?;
+                from = to;
+            }
+        }
+        Ok(hits)
     })
 }
 
-const TRIM_BAND: u32 = 64;
+#[derive(Clone, Copy, Default)]
+struct Region {
+    x: u32,
+    y: u32,
+    width: u32,
+    height: u32,
+}
 
+// Indices match the script mask: right, left, bottom, top.
+const RIGHT: usize = 0;
+const LEFT: usize = 1;
+const BOTTOM: usize = 2;
+const TOP: usize = 3;
+
+impl Region {
+    fn find_alpha(self, edge: usize, data: &[u8], stride: usize) -> Option<u32> {
+        let row = |y: &u32| {
+            let start = *y as usize * stride;
+            data[start..start + self.width as usize * 4]
+                .chunks_exact(4)
+                .any(|p| p[3] != 0)
+        };
+        match edge {
+            TOP => (0..self.height).find(row).map(|y| self.y + y),
+            BOTTOM => (0..self.height).rfind(row).map(|y| self.y + y),
+            LEFT | RIGHT => {
+                // Walk mapped rows contiguously, narrowing the interval as
+                // opaque pixels are found. CPU reads may be uncached on Switch.
+                let mut lo = 0;
+                let mut hi = self.width as usize;
+                let mut found = None;
+                for line in data.chunks_exact(stride) {
+                    let mut pixels = line[lo * 4..hi * 4].chunks_exact(4);
+                    if edge == LEFT {
+                        if let Some(i) = pixels.position(|p| p[3] != 0) {
+                            hi = i;
+                            found = Some(self.x + i as u32);
+                        }
+                    } else if let Some(i) = pixels.rposition(|p| p[3] != 0) {
+                        lo += i + 1;
+                        found = Some(self.x + lo as u32 - 1);
+                    }
+                    if lo == hi {
+                        break;
+                    }
+                }
+                found
+            }
+            _ => unreachable!(),
+        }
+    }
+}
+
+const TRIM_BAND: u32 = 64;
 const TRIM_BAND_MAX: u32 = 512;
 
-fn trim_bounds_with<F>(width: u32, height: u32, mask: i64, mut read: F) -> Result<Option<(u32, u32, u32, u32)>, Diag>
-where
-    F: FnMut(u32, u32, u32, u32) -> Result<Surface, Diag>,
-{
+fn trim_bounds_with(
+    width: u32,
+    height: u32,
+    mask: i64,
+    mut read: impl FnMut(&[Region], &[usize]) -> Result<[Option<u32>; 4], Diag>,
+) -> Result<Option<(u32, u32, u32, u32)>, Diag> {
     if width == 0 || height == 0 {
         return Ok(None);
     }
-    if mask & 0xF == 0 {
-        return Ok(Some((0, 0, width - 1, height - 1)));
-    }
-    let row_empty = |surface: &Surface, row: u32| -> bool {
-        let stride = surface.width as usize;
-        (0..surface.width).all(|x| surface.rgba[(row as usize * stride + x as usize) * 4 + 3] == 0)
-    };
-    let col_empty = |surface: &Surface, col: u32| -> bool {
-        let stride = surface.width as usize;
-        (0..surface.height).all(|y| surface.rgba[((y as usize) * stride + col as usize) * 4 + 3] == 0)
-    };
-
-    let mut top = 0u32;
-    if mask & 8 != 0 {
-        let mut y = 0u32;
-        let mut band = TRIM_BAND;
-        'top: loop {
-            let band_h = (height - y).min(band);
-            let surface = read(0, y, width, band_h)?;
-            for row in 0..band_h {
-                if !row_empty(&surface, row) {
-                    top = y + row;
-                    break 'top;
-                }
+    let mut pending = mask & 15;
+    let mut bounds = [width - 1, 0, height - 1, 0];
+    let mut band = TRIM_BAND;
+    let mut offset = 0;
+    while pending != 0 {
+        let mut regions = [Region::default(); 4];
+        let mut edges = [0; 4];
+        let mut count = 0;
+        for edge in 0..4 {
+            if pending & (1 << edge) == 0 {
+                continue;
             }
-            y += band_h;
-            band = band.saturating_mul(2).min(TRIM_BAND_MAX);
-            if y >= height {
+            // Entirely transparent rows never affect a column bound, and vice versa.
+            // Probe all outstanding edges in parallel, skipping proven empty margins.
+            let mut r = Region {
+                x: bounds[LEFT],
+                y: bounds[TOP],
+                width: bounds[RIGHT] + 1 - bounds[LEFT],
+                height: bounds[BOTTOM] + 1 - bounds[TOP],
+            };
+            let span = if edge < BOTTOM { width } else { height };
+            if offset >= span {
                 return Ok(None);
             }
+            let size = (span - offset).min(band);
+            let origin = if edge == TOP || edge == LEFT {
+                offset
+            } else {
+                span - offset - size
+            };
+            if edge < BOTTOM {
+                r.x = origin;
+                r.width = size;
+            } else {
+                r.y = origin;
+                r.height = size;
+            }
+            edges[count] = edge;
+            regions[count] = r;
+            count += 1;
         }
-    }
-
-    let mut bottom = height - 1;
-    if mask & 4 != 0 {
-        let mut end = height;
-        let mut band = TRIM_BAND;
-        'bottom: loop {
-            let start = end.saturating_sub(band);
-            let band_h = end - start;
-            let surface = read(0, start, width, band_h)?;
-            for row in (0..band_h).rev() {
-                if !row_empty(&surface, row) {
-                    bottom = start + row;
-                    break 'bottom;
-                }
-            }
-            end = start;
-            band = band.saturating_mul(2).min(TRIM_BAND_MAX);
-            if end == 0 {
-                return Ok(None);
-            }
-        }
-    }
-    if top > bottom {
-        return Ok(None);
-    }
-
-    let rows = bottom - top + 1;
-    let mut left = 0u32;
-    if mask & 2 != 0 {
-        let mut x = 0u32;
-        let mut band = TRIM_BAND;
-        'left: loop {
-            let band_w = (width - x).min(band);
-            let surface = read(x, top, band_w, rows)?;
-            for col in 0..band_w {
-                if !col_empty(&surface, col) {
-                    left = x + col;
-                    break 'left;
-                }
-            }
-            x += band_w;
-            band = band.saturating_mul(2).min(TRIM_BAND_MAX);
-            if x >= width {
-                return Ok(None);
+        let hits = read(&regions[..count], &edges[..count])?;
+        for &edge in &edges[..count] {
+            if let Some(at) = hits[edge] {
+                bounds[edge] = at;
+                pending &= !(1 << edge);
             }
         }
+        offset += band;
+        band = (band * 2).min(TRIM_BAND_MAX);
     }
-
-    let mut right = width - 1;
-    if mask & 1 != 0 {
-        let mut end = width;
-        let mut band = TRIM_BAND;
-        'right: loop {
-            let start = end.saturating_sub(band);
-            let band_w = end - start;
-            let surface = read(start, top, band_w, rows)?;
-            for col in (0..band_w).rev() {
-                if !col_empty(&surface, col) {
-                    right = start + col;
-                    break 'right;
-                }
-            }
-            end = start;
-            band = band.saturating_mul(2).min(TRIM_BAND_MAX);
-            if end == 0 {
-                return Ok(None);
-            }
-        }
-    }
-    if left > right {
-        return Ok(None);
-    }
-    Ok(Some((left, top, right, bottom)))
+    Ok(Some((bounds[LEFT], bounds[TOP], bounds[RIGHT], bounds[BOTTOM])))
 }
 
 pub fn dump_texture(ctx: &GpuContext, texture: &wgpu::Texture, width: u32, height: u32) -> Result<Vec<u8>, Diag> {
@@ -529,17 +590,17 @@ mod tests {
     }
 
     fn trim_of(width: u32, height: u32, rgba: &[u8], mask: i64) -> Option<(u32, u32, u32, u32)> {
-        trim_bounds_with(width, height, mask, |x, y, w, h| {
-            let mut out = Vec::with_capacity((w as usize) * (h as usize) * 4);
-            for row in y..y + h {
-                let start = ((row as usize) * (width as usize) + x as usize) * 4;
-                out.extend_from_slice(&rgba[start..start + (w as usize) * 4]);
+        trim_bounds_with(width, height, mask, |regions, edges| {
+            let mut hits = [None; 4];
+            for (&region, &edge) in regions.iter().zip(edges) {
+                let mut out = Vec::new();
+                for row in region.y..region.y + region.height {
+                    let start = ((row as usize) * (width as usize) + region.x as usize) * 4;
+                    out.extend_from_slice(&rgba[start..start + region.width as usize * 4]);
+                }
+                hits[edge] = region.find_alpha(edge, &out, region.width as usize * 4);
             }
-            Ok(Surface {
-                width: w,
-                height: h,
-                rgba: out,
-            })
+            Ok(hits)
         })
         .expect("trim")
     }
@@ -558,6 +619,52 @@ mod tests {
 
         let full = opaque_rect(10, 9, (0, 0, 9, 8));
         assert_eq!(trim_of(10, 9, &full, 15), Some((0, 0, 9, 8)));
+    }
+
+    #[test]
+    fn trim_batches_all_requested_edges_per_round() {
+        let mut batches = 0;
+        let bounds = trim_bounds_with(1024, 768, 15, |regions, edges| {
+            assert_eq!(regions.len(), 4);
+            assert_eq!(edges, &[RIGHT, LEFT, BOTTOM, TOP]);
+            batches += 1;
+            Ok(if batches == 1 {
+                [None; 4]
+            } else {
+                [Some(867), Some(156), Some(611), Some(156)]
+            })
+        })
+        .unwrap();
+        assert_eq!(batches, 2);
+        assert_eq!(bounds, Some((156, 156, 867, 611)));
+    }
+
+    #[test]
+    fn trim_all_masks_match_cpu_for_sparse_and_transparent_textures() {
+        use crate::core::{texture::trim_bounds_of, Texture};
+        for (width, height) in [(1, 1), (17, 66), (261, 97), (1361, 65)] {
+            let mut texture = Texture {
+                width,
+                height,
+                rgba: vec![0; width as usize * height as usize * 4],
+            };
+            for point in [
+                None,
+                Some((width / 2, height / 2)),
+                Some((0, height - 1)),
+                Some((width - 1, 0)),
+            ] {
+                if let Some((x, y)) = point {
+                    texture.rgba[((y * width + x) * 4 + 3) as usize] = 1;
+                }
+                for mask in 0..=15 {
+                    assert_eq!(
+                        trim_of(width, height, &texture.rgba, mask),
+                        trim_bounds_of(&texture, mask)
+                    );
+                }
+            }
+        }
     }
 
     #[test]

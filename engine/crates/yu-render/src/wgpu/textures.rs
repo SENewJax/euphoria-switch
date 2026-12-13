@@ -50,6 +50,10 @@ pub struct TextureCache {
 
     asset_keys: BTreeMap<u64, Vec<u8>>,
 
+    // Replaced assets may still be aliased by snapshots or retained surfaces.
+    retired_assets: Vec<u64>,
+    retire_dirty: bool,
+
     movie_slots: BTreeMap<Vec<u8>, Vec<MovieSlot>>,
     solid_id: Option<u64>,
 
@@ -71,6 +75,8 @@ impl TextureCache {
             asset_ids: BTreeMap::new(),
             asset_texture_ids: std::collections::BTreeSet::new(),
             asset_keys: BTreeMap::new(),
+            retired_assets: Vec::new(),
+            retire_dirty: false,
             movie_slots: BTreeMap::new(),
             solid_id: None,
             solid_fills: BTreeMap::new(),
@@ -162,16 +168,18 @@ impl TextureCache {
                 self.asset_ids.insert(key.to_vec(), (id, generation));
                 return Ok(id);
             }
-
-            self.asset_texture_ids.remove(&id);
-            self.asset_keys.remove(&id);
-            self.asset_ids.remove(key);
         }
         let bytes = texture.rgba.len();
         let started = std::time::Instant::now();
         let uploaded = self.upload(ctx, width, height, &texture.rgba, "asset texture")?;
         let upload_us = started.elapsed().as_micros() as u64;
-        self.asset_ids.insert(key.to_vec(), (uploaded, generation));
+        // Keep the previous mapping intact until the replacement upload succeeds.
+        if let Some((old, _)) = self.asset_ids.insert(key.to_vec(), (uploaded, generation)) {
+            self.asset_texture_ids.remove(&old);
+            self.asset_keys.remove(&old);
+            self.retired_assets.push(old);
+            self.retire_dirty = true;
+        }
         self.asset_texture_ids.insert(uploaded);
         self.asset_keys.insert(uploaded, key.to_vec());
         self.asset_upload_bytes = self.asset_upload_bytes.saturating_add(bytes as u64);
@@ -352,6 +360,23 @@ impl TextureCache {
         out.extend(self.textures.keys().copied());
     }
 
+    pub(crate) fn retire_dirty(&self) -> bool {
+        self.retire_dirty
+    }
+
+    // Called after encoding. The command buffer owns its references; future
+    // passes can still need old IDs via a live layer or a deferred snapshot.
+    pub(crate) fn collect_retired(&mut self, aliases: &BTreeSet<u64>) {
+        self.retire_dirty = false;
+        self.retired_assets.retain(|id| {
+            if aliases.contains(id) {
+                return true;
+            }
+            self.textures.remove(id);
+            false
+        });
+    }
+
     pub fn remove(&mut self, id: u64, pipelines: &mut PipelineCache) {
         if self.is_pinned(id) {
             return;
@@ -362,6 +387,8 @@ impl TextureCache {
     }
 
     pub fn clear_transient(&mut self, pipelines: &mut PipelineCache) {
+        self.retired_assets.clear();
+        self.retire_dirty = false;
         let stale: Vec<u64> = self
             .textures
             .keys()

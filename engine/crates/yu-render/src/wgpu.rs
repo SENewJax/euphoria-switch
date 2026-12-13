@@ -17,7 +17,7 @@ pub use textures::{GpuTexture, RenderTarget, TextureCache};
 
 pub use crate::core::{AssetIssue, RenderReport, SkippedOp, Surface, TextureStore};
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::BTreeMap;
 use std::rc::Rc;
 use std::sync::Arc;
@@ -119,8 +119,47 @@ fn changed_vertices(old: &[u8], new: &[u8]) -> std::ops::Range<usize> {
     first..end
 }
 
+// A streaming host can combine the scene and the display pass in one submit.
+// Snapshot readers share this slot so even a reader created at boot observes
+// the scene before issuing its own copy.
+struct SceneQueue {
+    queue: wgpu::Queue,
+    batching: Cell<bool>,
+    pending: Cell<Option<wgpu::CommandBuffer>>,
+}
+
+impl SceneQueue {
+    fn flush(&self) {
+        if let Some(scene) = self.pending.take() {
+            self.queue.submit([scene]);
+        }
+    }
+}
+
+/// Scoped to one host tick. An acquire timeout, skipped present or early
+/// return still submits a completed scene before the next tick.
+#[must_use]
+pub struct PresentationBatch(Rc<SceneQueue>);
+
+impl PresentationBatch {
+    pub fn submit(self, display: wgpu::CommandBuffer) {
+        match self.0.pending.take() {
+            Some(scene) => self.0.queue.submit([scene, display]),
+            None => self.0.queue.submit([display]),
+        };
+    }
+}
+
+impl Drop for PresentationBatch {
+    fn drop(&mut self) {
+        self.0.batching.set(false);
+        self.0.flush();
+    }
+}
+
 struct WgpuSnapshotSource {
     ctx: GpuContext,
+    scene: Rc<SceneQueue>,
     readback: readback::ReadbackCache,
     registry: Rc<RefCell<BTreeMap<CopyId, Rc<surfaces::TexRef>>>>,
 
@@ -129,6 +168,7 @@ struct WgpuSnapshotSource {
 
 impl crate::core::SnapshotSource for WgpuSnapshotSource {
     fn read(&mut self, id: CopyId) -> Option<Surface> {
+        self.scene.flush();
         let (width, height, texture) = {
             let registry = self.registry.borrow();
             let target = registry.get(&id)?;
@@ -141,6 +181,7 @@ impl crate::core::SnapshotSource for WgpuSnapshotSource {
     }
 
     fn read_screen(&mut self) -> Option<Surface> {
+        self.scene.flush();
         let (width, height, texture) = {
             let screen = self.screen_surface.borrow();
             let target = screen.as_ref()?;
@@ -160,6 +201,7 @@ impl crate::core::SnapshotSource for WgpuSnapshotSource {
 
 pub struct WgpuRenderer {
     ctx: GpuContext,
+    scene: Rc<SceneQueue>,
     textures: TextureStore,
     gpu_textures: TextureCache,
     pipelines: PipelineCache,
@@ -261,6 +303,7 @@ impl WgpuRenderer {
     pub fn snapshot_source(&self) -> Box<dyn crate::core::SnapshotSource> {
         Box::new(WgpuSnapshotSource {
             ctx: self.ctx.clone(),
+            scene: Rc::clone(&self.scene),
             readback: readback::ReadbackCache::new(),
             registry: Rc::clone(&self.snapshot_registry),
             screen_surface: Rc::clone(&self.screen_surface),
@@ -318,6 +361,11 @@ impl WgpuRenderer {
         let mut targets = TargetSet::new();
         targets.set_defer_enabled(tuning.snapshot_defer);
         Ok(Self {
+            scene: Rc::new(SceneQueue {
+                queue: ctx.queue.clone(),
+                batching: Cell::new(false),
+                pending: Cell::new(None),
+            }),
             ctx,
             textures,
             gpu_textures,
@@ -426,6 +474,7 @@ impl WgpuRenderer {
     }
 
     pub fn reset(&mut self) {
+        self.scene.flush();
         self.backbuffer = None;
         self.backbuffer_gpu = None;
         self.plan_scratch = passes::FramePlan::default();
@@ -478,6 +527,13 @@ impl WgpuRenderer {
             .map(|(out, _)| out)
     }
 
+    /// Defer streaming submissions for this presentation only. The caller
+    /// must use the returned batch for the display pass on the same device.
+    pub fn begin_presentation(&self) -> PresentationBatch {
+        assert!(!self.scene.batching.replace(true), "nested presentation");
+        PresentationBatch(Rc::clone(&self.scene))
+    }
+
     pub fn render_frame_streaming(&mut self, frame: &CompositorFrame) -> Result<StreamingFrameOutput, Diag> {
         let (out, screen) = self.render_inner(frame, None, true)?;
         let Some(screen) = screen else {
@@ -501,6 +557,7 @@ impl WgpuRenderer {
     }
 
     pub fn read_snapshot(&mut self, id: CopyId) -> Option<Surface> {
+        self.scene.flush();
         let (width, height, texture) = {
             let target = self.targets.snapshot(id)?;
             (target.width, target.height, target.texture.clone())
@@ -516,6 +573,7 @@ impl WgpuRenderer {
     }
 
     pub fn read_screen_now(&mut self) -> Result<Surface, Diag> {
+        self.scene.flush();
         let (width, height, texture) = {
             let target = self.targets.screen().ok_or_else(|| {
                 Diag::fatal(device::code::TARGET, yu_log::Boundary::Platform).with_detail("no screen target to read")
@@ -582,6 +640,7 @@ impl WgpuRenderer {
     }
 
     pub fn dump_layers(&mut self, filter: &str, mut emit: impl FnMut(&str, &Surface)) -> Result<usize, Diag> {
+        self.scene.flush();
         let items = self.surfaces.materialized_layers();
         let mut written = 0usize;
         for (id, tex) in items {
@@ -624,6 +683,8 @@ impl WgpuRenderer {
         scale: Option<(Viewport, ScaleFilter)>,
         streaming: bool,
     ) -> Result<(WgpuRenderOutput, Option<(u64, u32, u32)>), Diag> {
+        // Never let writes or readbacks for a second render overtake the first.
+        self.scene.flush();
         let timing = self.tuning.render_timing;
         let started = std::time::Instant::now();
 
@@ -682,13 +743,18 @@ impl WgpuRenderer {
         let t_encode = started.elapsed() - t_plan;
 
         let surface_released = self.surfaces.stats().released;
-        if !evicted.is_empty() || surface_released != self.last_surface_released || frame.frame % 60 == 0 {
+        if !evicted.is_empty()
+            || self.gpu_textures.retire_dirty()
+            || surface_released != self.last_surface_released
+            || frame.frame % 60 == 0
+        {
             self.last_surface_released = surface_released;
             self.live_tex_scratch.clear();
             self.surfaces.live_texture_ids(&mut self.live_tex_scratch);
             self.targets.live_texture_ids(&mut self.live_tex_scratch);
-            self.gpu_textures.live_texture_ids(&mut self.live_tex_scratch);
             self.text_uploads.live_texture_ids(&mut self.live_tex_scratch);
+            self.gpu_textures.collect_retired(&self.live_tex_scratch);
+            self.gpu_textures.live_texture_ids(&mut self.live_tex_scratch);
             self.pipelines.retain_textures(&self.live_tex_scratch);
         }
 
@@ -700,7 +766,11 @@ impl WgpuRenderer {
         let (screen_surface, screen_readback_bytes) = if streaming {
             // Group copies are composed from their offscreen targets. Capture clients
             // request exact pixels from the GPU on demand via snapshot_source().
-            self.ctx.queue.submit(Some(encoder.finish()));
+            if self.scene.batching.get() {
+                self.scene.pending.set(Some(encoder.finish()));
+            } else {
+                self.ctx.queue.submit([encoder.finish()]);
+            }
             (
                 streaming_surface(self.backbuffer.as_ref(), screen_width, screen_height),
                 0u64,
@@ -1307,6 +1377,153 @@ mod tests {
             status: OpStatus::Executable,
         }));
         pass
+    }
+
+    #[test]
+    fn independent_group_survives_texture_pass_and_competing_group_writers() {
+        use passes::{reusable_groups, PlannedPass, PlannedTarget};
+        let mut frame = CompositorFrame::new(1, Viewport::new(8, 8));
+        let a = LayerId::new(b"A");
+        let b = LayerId::new(b"B");
+        let c = LayerId::new(b"C");
+        frame.passes.push(copy_pass(1, CopySource::Layer(LayerId::new(b"A/L"))));
+        for group in [&a, &b, &c, &c] {
+            frame.passes.push(Pass::new(PassTarget::Offscreen(group.clone())));
+        }
+        let prior = PlannedPass {
+            target: Some(PlannedTarget::Offscreen(b.clone())),
+            ..Default::default()
+        };
+        let reusable = reusable_groups(&frame, &[prior]);
+        assert_eq!(reusable.len(), 1);
+        assert!(reusable.contains(&a));
+    }
+
+    #[test]
+    #[ignore = "requires a graphics adapter"]
+    fn resized_asset_retires_bindings_but_preserves_snapshot_aliases() {
+        use pipelines::FilterKind;
+        use yu_vfs::{Codec, MemSource};
+
+        let store = TextureStore::new(Box::new(MemSource::new(Codec::Cp932)), Codec::Cp932, Vec::new());
+        let mut renderer = WgpuRenderer::new(store).unwrap();
+        let key = b":subtitle/current";
+        let mut first = None;
+        let mut aliases = std::collections::BTreeSet::new();
+        for n in 0..16 {
+            let width = if n % 2 == 0 { 8 } else { 16 };
+            renderer
+                .textures
+                .insert_rgba(key, width, 1, [n, 0, 0, 255].repeat(width as usize));
+            let id = renderer
+                .gpu_textures
+                .ensure_asset(&renderer.ctx, &mut renderer.textures, key)
+                .unwrap();
+            let texture = renderer.gpu_textures.get(id).unwrap();
+            renderer
+                .pipelines
+                .ensure_bind_group(&renderer.ctx, id, &texture.view, FilterKind::Point)
+                .unwrap();
+            if n == 0 {
+                first = Some(id);
+                renderer.targets.set_snapshot(
+                    CopyId(7),
+                    Rc::new(surfaces::TexRef {
+                        id,
+                        width,
+                        height: 1,
+                        texture: texture.texture.clone(),
+                        view: texture.view.clone(),
+                    }),
+                );
+            }
+            aliases.clear();
+            renderer.targets.live_texture_ids(&mut aliases);
+            if n > 0 {
+                assert!(renderer.gpu_textures.retire_dirty());
+            }
+            renderer.gpu_textures.collect_retired(&aliases);
+            renderer.gpu_textures.live_texture_ids(&mut aliases);
+            renderer.pipelines.retain_textures(&aliases);
+            assert!(renderer.gpu_textures.get(first.unwrap()).is_some());
+            assert_eq!(renderer.gpu_textures.cached_textures(), if n == 0 { 1 } else { 2 });
+        }
+        assert_eq!(
+            renderer.read_snapshot(CopyId(7)).unwrap(),
+            Surface::new(8, 1, [0, 0, 0, 255])
+        );
+        // Dropping the last alias lets the periodic collection retire its old ID.
+        let frame = CompositorFrame::new(60, Viewport::new(8, 8));
+        renderer.render_frame_streaming(&frame).unwrap();
+        assert!(renderer.gpu_textures.get(first.unwrap()).is_none());
+        assert_eq!(renderer.gpu_textures.cached_textures(), 1);
+        assert_eq!(renderer.bind_group_count(), 1);
+    }
+
+    #[test]
+    fn presentation_batch_orders_scene_and_flushes_on_capture_or_skip() {
+        use yu_vfs::{Codec, MemSource};
+        let ctx = match GpuContext::new(&DeviceOptions::default()) {
+            Ok(ctx) => ctx,
+            Err(d) if d.code == device::code::ADAPTER_UNAVAILABLE => {
+                eprintln!("skipping GPU test: {}", d.detail);
+                return;
+            }
+            Err(d) => panic!("GPU initialization failed: {d:?}"),
+        };
+        let store = TextureStore::new(Box::new(MemSource::new(Codec::Cp932)), Codec::Cp932, Vec::new());
+        let mut renderer = WgpuRenderer::new_with_context(store, ctx).unwrap();
+        let mut reader = renderer.snapshot_source();
+        let mut scene = CompositorFrame::new(1, Viewport::new(4, 4));
+        scene.clear = Clear::explicit([255, 0, 0, 255]);
+        let batch = renderer.begin_presentation();
+        renderer.render_frame_streaming(&scene).unwrap();
+        let pending = renderer.scene.pending.take().expect("scene waits for display");
+        renderer.scene.pending.set(Some(pending));
+        let screen = renderer.screen_target().unwrap().3;
+        let dest = renderer.ctx.device.create_texture(&wgpu::TextureDescriptor {
+            texture_binding_view_dimension: None,
+            label: Some("presentation batch test"),
+            size: screen.size(),
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: screen.format(),
+            usage: wgpu::TextureUsages::COPY_SRC | wgpu::TextureUsages::COPY_DST,
+            view_formats: &[],
+        });
+        let mut display = renderer.ctx.device.create_command_encoder(&Default::default());
+        display.copy_texture_to_texture(screen.as_image_copy(), dest.as_image_copy(), screen.size());
+        batch.submit(display.finish());
+        assert_eq!(
+            readback::read_texture(&renderer.ctx, &dest, 4, 4).unwrap(),
+            Surface::new(4, 4, [255, 0, 0, 255])
+        );
+
+        let batch = renderer.begin_presentation();
+        scene.clear = Clear::explicit([0, 255, 0, 255]);
+        renderer.render_frame_streaming(&scene).unwrap();
+        assert_eq!(reader.read_screen().unwrap(), Surface::new(4, 4, [0, 255, 0, 255]));
+        assert!(renderer.scene.pending.take().is_none());
+        drop(batch);
+
+        // An acquire timeout returns before submitting the display commands.
+        let batch = renderer.begin_presentation();
+        scene.clear = Clear::explicit([0, 0, 255, 255]);
+        renderer.render_frame_streaming(&scene).unwrap();
+        drop(batch);
+        assert!(renderer.scene.pending.take().is_none());
+        assert_eq!(
+            renderer.read_screen_now().unwrap(),
+            Surface::new(4, 4, [0, 0, 255, 255])
+        );
+
+        let batch = renderer.begin_presentation();
+        renderer.render_frame_streaming(&scene).unwrap();
+        renderer.reset();
+        assert!(renderer.scene.pending.take().is_none());
+        assert!(reader.read_screen().is_none());
+        drop(batch);
     }
 
     #[test]

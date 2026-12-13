@@ -402,7 +402,40 @@ pub struct Cmd {
 
     pub varact_plan: Option<VaractPlan>,
 
+    constant_query: Option<Box<ConstantQuery>>,
+
     pub call_translated: bool,
+}
+
+// The destination may contain dynamic indices. Evaluate it on every query,
+// even when the graphics command's inputs are entirely constant.
+struct ConstantQuery {
+    destination: usize,
+    args: Box<[crate::event::ArgValue]>,
+}
+
+impl ConstantQuery {
+    fn from_windows(params: &[String], windows: &[CmdWindow]) -> Option<Box<Self>> {
+        let mut destination = None;
+        let mut args = Vec::new();
+        for (index, w) in windows.iter().enumerate() {
+            if w.rec.length == 0 {
+                continue;
+            }
+            let slot = w.rec.kind;
+            if params.get(usize::from(slot))?.as_str() == "LET" {
+                if destination.replace(index).is_some() {
+                    return None;
+                }
+            } else {
+                args.push(crate::event::ArgValue::new(slot, w.const_value.clone()?));
+            }
+        }
+        Some(Box::new(Self {
+            destination: destination?,
+            args: args.into_boxed_slice(),
+        }))
+    }
 }
 
 #[derive(Clone, Debug, Default)]
@@ -528,6 +561,52 @@ impl PrefetchIndex {
     }
 }
 
+#[derive(Default)]
+struct TaskSnapshot {
+    entries: Vec<TaskView>,
+    // Only large task sets queried by ID pay for this index.
+    index: std::cell::OnceCell<FxHashMap<String, usize>>,
+}
+
+impl TaskSnapshot {
+    fn refresh(&mut self, nodes: &[TaskNode], pending: &[TaskNode]) {
+        let len = nodes.len() + pending.len();
+        let mut rebuild = self.entries.len() != len;
+        self.entries.resize_with(len, TaskView::default);
+        for (view, node) in self.entries.iter_mut().zip(nodes.iter().chain(pending)) {
+            if view.id != node.id {
+                view.id.clone_from(&node.id);
+                rebuild = true;
+            }
+            rebuild |= view.finished != node.finished;
+            view.enabled = node.enabled;
+            view.active = node.active;
+            view.priority = node.priority;
+            view.finished = node.finished;
+            view.script_id = node.script_id;
+            view.pc = node.pc;
+            view.main = node.main;
+        }
+        if rebuild {
+            self.index.take();
+        }
+    }
+
+    fn live(&self, id: &str) -> Option<&TaskView> {
+        if self.entries.len() < 16 {
+            return self.entries.iter().find(|v| v.id == id && !v.finished);
+        }
+        let index = self.index.get_or_init(|| {
+            let mut index = FxHashMap::default();
+            for (i, entry) in self.entries.iter().enumerate().filter(|(_, v)| !v.finished) {
+                index.entry(entry.id.clone()).or_insert(i);
+            }
+            index
+        });
+        self.entries.get(*index.get(id)?)
+    }
+}
+
 pub struct Vm {
     src: Box<dyn yu_vfs::DataSource>,
 
@@ -538,6 +617,7 @@ pub struct Vm {
 
     pub(crate) label_cache: rustc_hash::FxHashMap<(u32, u32), LabelTarget>,
     prefetch_indices: std::cell::RefCell<FxHashMap<u32, Rc<PrefetchIndex>>>,
+    local_indices: Option<FxHashMap<u16, Vec<usize>>>,
     scheduler: Scheduler,
     store: VariableStore,
 
@@ -600,6 +680,7 @@ pub struct Vm {
     handler_of: Vec<crate::vm::handlers::HandlerKind>,
 
     param_plans: Vec<Vec<(usize, crate::expr::ParamTy)>>,
+    param_names_by_opcode: Vec<Option<Rc<[String]>>>,
 
     compiled: Vec<Option<CompiledScript>>,
 
@@ -706,7 +787,7 @@ pub struct Vm {
 
     cur_task_seq: u64,
 
-    task_view: Vec<TaskView>,
+    task_view: TaskSnapshot,
 
     asset_size_cache: FxHashMap<Vec<u8>, Option<(u32, u32)>>,
 
@@ -832,6 +913,7 @@ impl Vm {
             semantics,
             label_cache: rustc_hash::FxHashMap::default(),
             prefetch_indices: std::cell::RefCell::new(FxHashMap::default()),
+            local_indices: None,
             scheduler: Scheduler::new(),
             store: {
                 let mut store = VariableStore::new();
@@ -879,6 +961,7 @@ impl Vm {
             rng: crate::rng::Mt19937::new(cfg.rng_seed),
             record_events: cfg.record_events,
             handler_of,
+            param_names_by_opcode: vec![None; param_plans.len()],
             param_plans,
             compiled: Vec::new(),
             eval_scratch: Vec::new(),
@@ -939,7 +1022,7 @@ impl Vm {
             cur_pc: pc,
             cur_task: MAIN_TASK_ID.to_string(),
             cur_task_seq: u64::MAX,
-            task_view: Vec::new(),
+            task_view: TaskSnapshot::default(),
             asset_size_cache: FxHashMap::default(),
             movie_meta_cache: FxHashMap::default(),
             movie: MovieState::default(),
@@ -1063,14 +1146,30 @@ impl Vm {
     }
 
     fn apply_script_locals(&mut self, script_id: u32) {
-        let records: Vec<_> = self.tables.boot.vars.locals_of(script_id as u16).cloned().collect();
-        for r in records {
+        // Preserve declaration order and evaluate initializers only on entry.
+        let indices = self.local_indices.get_or_insert_with(|| {
+            let mut map = FxHashMap::<u16, Vec<usize>>::default();
+            for (index, r) in self.tables.boot.vars.records.iter().enumerate() {
+                if r.kind == 2 {
+                    map.entry(r.script_id).or_default().push(index);
+                }
+            }
+            map
+        });
+        let Some(indices) = indices.get(&(script_id as u16)).cloned() else {
+            return;
+        };
+        for index in indices {
+            let r = &self.tables.boot.vars.records[index];
             let Some(ty) = r.elem_type() else { continue };
-            let dims: Vec<usize> = r.dims.iter().map(|&d| d as usize).collect();
-            let init = self.ysv_init_value(&r, ty, script_id);
-
-            self.store
-                .declare_if_absent(VarRef::new(VarSpace::for_elem(ty), r.var_id), ty, &dims, &init);
+            let var = VarRef::new(VarSpace::for_elem(ty), r.var_id);
+            let dims: smallvec::SmallVec<[usize; 4]> = r.dims.iter().map(|&d| d as usize).collect();
+            let init = if r.str_init_bytes().is_some() {
+                self.ysv_init_value(&r.clone(), ty, script_id)
+            } else {
+                r.init_value().unwrap_or_else(|| ty.default_value())
+            };
+            self.store.declare_if_absent(var, ty, &dims, &init);
         }
     }
 
@@ -1083,6 +1182,8 @@ impl Vm {
     }
 
     pub fn tables_mut(&mut self) -> &mut TableSet {
+        self.local_indices = None;
+        self.prefetch_indices.get_mut().clear();
         &mut self.tables
     }
 
@@ -1092,6 +1193,13 @@ impl Vm {
 
     pub fn take_events(&mut self) -> Vec<VmEvent> {
         std::mem::take(&mut self.events)
+    }
+
+    /// Hosts that have already consumed the events can keep the queue allocation.
+    pub fn discard_events(&mut self) -> usize {
+        let count = self.events.len();
+        self.events.clear();
+        count
     }
 
     pub fn drain_events(&mut self, out: &mut Vec<VmEvent>) {
@@ -1195,10 +1303,6 @@ impl Vm {
 
     pub fn scheduler(&self) -> &Scheduler {
         &self.scheduler
-    }
-
-    pub(crate) fn task_view(&self) -> &[TaskView] {
-        &self.task_view
     }
 
     pub fn store(&self) -> &VariableStore {
@@ -1479,6 +1583,10 @@ impl Vm {
 
     pub fn text_frame(&self, since: usize) -> crate::text::TextFrame {
         self.text.text_frame(since)
+    }
+
+    pub fn update_text_frame(&self, frame: &mut crate::text::TextFrame) {
+        self.text.update_text_frame(frame);
     }
 
     pub fn text_steps_len(&self) -> usize {
@@ -2167,7 +2275,7 @@ impl Vm {
         let literal_entries = self
             .translation
             .as_ref()
-            .map(|table| table.literals_for(script_id, pc))
+            .map(|table| table.literal_slice(script_id, pc))
             .unwrap_or_default();
         let mut literal_applied = 0usize;
         let mut literal_missing = 0usize;
@@ -2186,16 +2294,13 @@ impl Vm {
             ));
         };
 
-        cmd.param_names = self
-            .tables
-            .boot
-            .yscm
-            .command(group.opcode)
-            .map(|c| c.params.iter().map(|p| p.name.clone()).collect::<Vec<_>>())
-            .unwrap_or_default()
-            .into();
         let name = match self.tables.boot.yscm.command(group.opcode) {
-            Some(decl) => decl.name.as_str(),
+            Some(decl) => {
+                let names = self.param_names_by_opcode[usize::from(group.opcode)]
+                    .get_or_insert_with(|| decl.params.iter().map(|p| p.name.clone()).collect());
+                cmd.param_names = Rc::clone(names);
+                decl.name.as_str()
+            }
             None => {
                 return Err(diag::fatal(
                     code::rt::CMD_UNKNOWN,
@@ -2321,6 +2426,9 @@ impl Vm {
         cmd.pc = pc;
 
         cmd.varact_plan = (name == "VARACT").then(|| handlers::build_varact_plan(&cmd.param_names, &cmd.windows));
+        if !self.record_events && name == "CGINFO" {
+            cmd.constant_query = ConstantQuery::from_windows(&cmd.param_names, &cmd.windows);
+        }
         cmd.call_translated = self
             .translation
             .as_ref()
@@ -3064,7 +3172,12 @@ impl TaskExecutor for Vm {
     }
 
     fn sync_task_view(&mut self, view: Vec<TaskView>) {
-        self.task_view = view;
+        self.task_view.entries = view;
+        self.task_view.index.take();
+    }
+
+    fn sync_task_nodes(&mut self, nodes: &[TaskNode], pending: &[TaskNode]) {
+        self.task_view.refresh(nodes, pending);
     }
 }
 
@@ -3357,6 +3470,75 @@ fn int_immediate(ins: &crate::expr::RawInstr) -> Option<i64> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cginfo_keeps_only_constant_inputs_and_dynamic_destination() {
+        let names = ["ID".to_string(), "LET".to_string(), "X".to_string()];
+        let window = |kind, const_value| CmdWindow {
+            rec: WindowRec {
+                kind,
+                flag: 0,
+                slot: u16::from(kind),
+                length: 1,
+                offset: 0,
+            },
+            payload: Vec::new(),
+            instrs: None,
+            const_value,
+            lvalue_plan: None,
+            simple: None,
+            eval_fails: false,
+            label_const: false,
+            label: None,
+            int_expr: None,
+        };
+        let mut windows = vec![
+            window(0, Some(Value::Str(b"sprite".to_vec()))),
+            window(1, None),
+            window(2, Some(Value::Int(1))),
+        ];
+        let query = ConstantQuery::from_windows(&names, &windows).unwrap();
+        assert_eq!(query.destination, 1);
+        assert_eq!(query.args.len(), 2);
+        assert_eq!(query.args[0].value, Value::Str(b"sprite".to_vec()));
+        assert_eq!(query.args[1].slot, 2);
+        windows.push(window(1, None));
+        assert!(ConstantQuery::from_windows(&names, &windows).is_none());
+        windows.pop();
+        windows[0].const_value = None;
+        assert!(ConstantQuery::from_windows(&names, &windows).is_none());
+    }
+
+    #[test]
+    fn task_snapshot_keeps_order_and_drops_stale_names() {
+        let mut sched = Scheduler::new();
+        for i in 0..20 {
+            sched.spawn(TaskSeed {
+                id: format!("id{i}"),
+                ..TaskSeed::main(0, i)
+            });
+        }
+        let mut view = TaskSnapshot::default();
+        let (nodes, pending) = sched.nodes().split_at(15);
+        view.refresh(nodes, pending);
+        assert!(view.index.get().is_none());
+        let id_address = view.live("id17").unwrap().id.as_ptr();
+        assert!(view.index.get().is_some());
+        sched.node_mut("id17").unwrap().pc = 81;
+        view.refresh(sched.nodes(), &[]);
+        let current = view.live("id17").unwrap();
+        assert_eq!(current.id.as_ptr(), id_address);
+        assert_eq!(current.pc, 81);
+        sched.node_mut("id17").unwrap().finished = true;
+        sched.node_mut("id16").unwrap().id = "new".to_string();
+        view.refresh(sched.nodes(), &[]);
+        assert!(view.live("id17").is_none());
+        assert!(view.live("id16").is_none());
+        assert_eq!(view.live("new").unwrap().pc, 16);
+        view.refresh(&sched.nodes()[..1], &[]);
+        assert!(view.live("new").is_none());
+        assert!(view.live("id0").is_some());
+    }
 
     #[test]
     fn prefetch_index_preserves_window_and_shared_traversal_budget() {

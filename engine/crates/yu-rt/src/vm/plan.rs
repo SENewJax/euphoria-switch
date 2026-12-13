@@ -2060,11 +2060,16 @@ impl Vm {
     }
 
     fn eval_call_arg_value(&self, st: &mut ExecState, script_id: u32, arg: CallArg) -> Option<Value> {
-        let table = self.compiled.get(script_id as usize)?.as_ref()?;
         let _ = arg.ty;
-        Some(match arg.expr {
+        self.eval_arg_expr(st, script_id, arg.expr)
+    }
+
+    #[inline]
+    fn eval_arg_expr(&self, st: &mut ExecState, script_id: u32, expr: CallArgExpr) -> Option<Value> {
+        Some(match expr {
             CallArgExpr::Int(expr) => Value::Int(self.eval_expr_ref(st, script_id, expr)?),
             CallArgExpr::StrLit(span) => {
+                let table = self.compiled.get(script_id as usize)?.as_ref()?;
                 let mut buf = st.take_str_buf();
                 buf.clear();
                 buf.extend_from_slice(table.str_bytes(span));
@@ -2465,18 +2470,7 @@ impl Vm {
                     && idno_value.is_some()
                     && (|| -> Option<()> {
                         for arg in &table.cg_args[start..start + usize::from(args_len)] {
-                            let value = match arg.expr {
-                                CallArgExpr::Int(expr) => Value::Int(self.eval_expr_ref(st, script_id, expr)?),
-                                CallArgExpr::StrLit(span) => Value::Str(table.str_bytes(span).to_vec()),
-                                CallArgExpr::StrVar(var) => Value::Str(self.store.scalar_str(var)?.to_vec()),
-                                CallArgExpr::StrParts { start: ps, len: pl } => {
-                                    let mut buf = Vec::new();
-                                    self.eval_str_parts_into(st, script_id, ps, pl, &mut buf)
-                                        .then_some(())
-                                        .or(None)?;
-                                    Value::Str(buf)
-                                }
-                            };
+                            let value = self.eval_arg_expr(st, script_id, arg.expr)?;
                             let (value, offset) = match (arg.comp, value) {
                                 (2, Value::Int(n)) => (Value::Int(n.wrapping_neg()), true),
                                 (2, Value::Float(f)) => (Value::Float(-f), true),
@@ -2492,22 +2486,29 @@ impl Vm {
                         Some(())
                     })()
                     .is_some();
-                if !ok {
-                    id_buf.clear();
-                    self.str_scratch = id_buf;
-                    args.clear();
-                    self.domain_args_scratch = args;
-                    return Ok(None);
-                }
-                let frame = self.frame;
-                if let Some(host) = self.graphics_host.as_mut() {
-                    host.apply_cg(&id_buf, idno_value.flatten(), &args, frame, Some(script_id), Some(pc));
+                if ok {
+                    if let Some(host) = self.graphics_host.as_mut() {
+                        host.apply_cg(
+                            &id_buf,
+                            idno_value.flatten(),
+                            &args,
+                            self.frame,
+                            Some(script_id),
+                            Some(pc),
+                        );
+                    }
                 }
                 id_buf.clear();
                 self.str_scratch = id_buf;
-                args.clear();
+                // The host borrows all arguments. Recover generated strings even
+                // when a later window fell back to generic evaluation.
+                for arg in args.drain(..) {
+                    if let Value::Str(bytes) = arg.value {
+                        st.recycle_str_buf(bytes);
+                    }
+                }
                 self.domain_args_scratch = args;
-                Ok(Some(StepOutcome::Continue))
+                Ok(ok.then_some(StepOutcome::Continue))
             }
             Plan::Go(label) => {
                 let (frame_if_depth, frame_loop_depth) =

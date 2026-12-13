@@ -447,6 +447,7 @@ pub(crate) fn plan(
     let dead_writes = dead_full_writes(frame);
 
     let mut snapshot_dedup: BTreeMap<SnapshotDedupKey, Rc<TexRef>> = BTreeMap::new();
+    let copy_index = std::cell::OnceCell::new();
     let mut merge_patches = MergePatches::for_frame(frame);
 
     let mark_ops = started.elapsed();
@@ -533,6 +534,7 @@ pub(crate) fn plan(
                     let result = apply_copy(
                         ctx,
                         frame,
+                        &copy_index,
                         &layer_index,
                         textures,
                         gpu,
@@ -598,20 +600,8 @@ pub(crate) fn plan(
 
     let mark_text_done = started.elapsed();
 
-    // Offscreen targets survive a frame. Only reuse pixels if each target has a
-    // single writer and no earlier copy/snapshot pass can have overwritten it.
-    let mut groups = rustc_hash::FxHashSet::default();
-    let isolated = frame.passes.iter().all(|pass| match &pass.target {
-        PassTarget::Texture(_) => false,
-        PassTarget::Offscreen(id) => groups.insert(id),
-        PassTarget::Screen => true,
-    });
-    if !isolated {
-        sprites.clear();
-    } else if sprites.len() < groups.len() {
-        sprites.resize_with(groups.len(), Default::default);
-    }
-    let mut slot = 0;
+    let reusable = crate::wgpu::passes::reusable_groups(frame, &passes);
+    sprites.groups.retain(|id, _| reusable.contains(id));
     for pass in &frame.passes {
         let PassTarget::Offscreen(id) = &pass.target else {
             continue;
@@ -619,6 +609,7 @@ pub(crate) fn plan(
         acc.passes += 1;
         let (width, height) = group_surface_size(frame, id);
         if width == 0 || height == 0 {
+            sprites.groups.remove(id);
             for op in &pass.ops {
                 acc.ops_total += 1;
                 acc.skip(op, "group.size.zero");
@@ -653,9 +644,9 @@ pub(crate) fn plan(
                 counted: true,
                 trace_geometry,
             };
-            if isolated {
-                let retained = sprites[slot].plan(&mut planner, &pass.ops, &mut planned, target)?;
-                slot += 1;
+            if reusable.contains(id) {
+                let cache = sprites.groups.entry(id.clone()).or_default();
+                let retained = cache.plan(&mut planner, &pass.ops, &mut planned, target)?;
                 if retained {
                     vertices.truncate(planned.first_vertex as usize);
                     acc.offscreen_passes += 1;
@@ -709,22 +700,20 @@ pub(crate) fn plan(
                 counted: true,
                 trace_geometry,
             };
-            if pass.ops.len() <= 1 || !isolated {
+            if pass.ops.len() <= 1 {
+                sprites.screen = Default::default();
                 for op in &pass.ops {
                     planner.plan_op(op, &mut planned)?;
                 }
             } else {
-                if slot == sprites.len() {
-                    sprites.push(Default::default());
-                }
-                sprites[slot].plan(&mut planner, &pass.ops, &mut planned, target)?;
-                slot += 1;
+                sprites.screen.plan(&mut planner, &pass.ops, &mut planned, target)?;
             }
         }
         passes.push(planned);
         screen_planned = true;
     }
     if !screen_planned {
+        sprites.screen = Default::default();
         let (width, height) = (frame.viewport.width, frame.viewport.height);
         targets.ensure_screen(ctx, width, height, pipelines)?;
         passes.push(PlannedPass {
@@ -735,7 +724,6 @@ pub(crate) fn plan(
         });
     }
 
-    sprites.truncate(if isolated { slot } else { 0 });
     let t_text = mark_text_done - mark_text;
 
     surfaces.retain_failed_image_prefixes(&acc.failed_targets);
@@ -2287,10 +2275,43 @@ fn finish_content(
     }
 }
 
+// Group replay uses all layers, including ones not needed by the final
+// screen. Build its lookup once on demand and keep the first pass per ID.
+struct CopyIndex<'a> {
+    layers: FxHashMap<&'a LayerId, &'a Layer>,
+    groups: FxHashMap<&'a LayerId, &'a Pass>,
+}
+
+impl<'a> CopyIndex<'a> {
+    fn new(frame: &'a CompositorFrame) -> Self {
+        let layers = frame.layers.iter().map(|layer| (&layer.id, layer.as_ref())).collect();
+        let mut groups = FxHashMap::default();
+        for pass in &frame.passes {
+            if let PassTarget::Offscreen(id) = &pass.target {
+                groups.entry(id).or_insert(pass);
+            }
+        }
+        Self { layers, groups }
+    }
+}
+
+#[test]
+fn replay_index_keeps_the_first_matching_offscreen_pass() {
+    let mut frame = CompositorFrame::new(1, yu_gfx::Viewport::new(16, 16));
+    let group = LayerId::new(b"Group");
+    frame.passes.push(Pass::new(PassTarget::Screen));
+    frame.passes.push(Pass::new(PassTarget::Offscreen(group.clone())));
+    frame.passes.push(Pass::new(PassTarget::Offscreen(group.clone())));
+    let index = CopyIndex::new(&frame);
+    assert_eq!(index.groups.len(), 1);
+    assert!(std::ptr::eq(index.groups[&group], &frame.passes[1]));
+}
+
 #[allow(clippy::too_many_arguments)]
-fn apply_copy(
+fn apply_copy<'a>(
     ctx: &GpuContext,
-    frame: &CompositorFrame,
+    frame: &'a CompositorFrame,
+    copy_index: &std::cell::OnceCell<CopyIndex<'a>>,
     layers: &FxHashMap<&LayerId, &Layer>,
     textures: &mut TextureStore,
     gpu: &mut TextureCache,
@@ -2450,8 +2471,24 @@ fn apply_copy(
             }
         }
         CopySource::Group(group) => {
+            let index = copy_index.get_or_init(|| CopyIndex::new(frame));
+            let pass = index
+                .groups
+                .get(group)
+                .ok_or_else(|| "gfx.copy.source.offscreen_missing".to_string())?;
             let tex = compose_group_content(
-                ctx, frame, textures, gpu, pipelines, targets, surfaces, contents, bases, writes, group,
+                ctx,
+                frame,
+                textures,
+                gpu,
+                pipelines,
+                targets,
+                contents,
+                bases,
+                writes,
+                group,
+                &index.layers,
+                pass,
             )?;
             Content::identity(tex, 0)
         }
@@ -2684,34 +2721,30 @@ fn screen_snapshot_content(
     snap_frame.filter = frame.filter;
     snap_frame.image_probe_order = frame.image_probe_order.clone();
     snap_frame.layers = snapshot.layers.clone();
-    snap_frame.passes = snapshot.passes.clone();
     snap_frame.text_draws = snapshot.text_draws.clone();
     snap_frame.text_revisions = snapshot.text_revisions.clone();
     snap_frame.text_layout = snapshot.text_layout.clone();
-    let screen_ops = snapshot
+    let screen_pass = snapshot
         .passes
         .iter()
         .find(|pass| matches!(pass.target, PassTarget::Screen))
-        .map(|pass| pass.ops.clone())
         .ok_or_else(|| "gfx.copy.screen_snapshot.pass_missing".to_string())?;
 
     let mut synth_name = format!("__screen_snapshot_{}", copy_id.0);
-    while snapshot.layer_ids.iter().any(|layer| layer.display() == synth_name)
-        || frame.layers.iter().any(|layer| layer.id.display() == synth_name)
+    while snapshot.layer_ids.contains(synth_name.as_bytes())
+        || frame
+            .layers
+            .iter()
+            .any(|layer| layer.id.as_bytes() == synth_name.as_bytes())
     {
         synth_name.push('_');
     }
     let synth = LayerId::new(synth_name.into_bytes());
-    snap_frame.passes.push(Pass {
-        target: PassTarget::Offscreen(synth.clone()),
-        ops: screen_ops,
-
-        clear: Some(frame.clear),
-    });
-
     let mut snap_contents = contents.clone();
-
+    let mut snap_layers = FxHashMap::default();
+    snap_layers.reserve(snapshot.layers.len());
     for snap_layer in &snapshot.layers {
+        snap_layers.insert(&snap_layer.id, snap_layer.as_ref());
         if let Some(live) = layers.get(&snap_layer.id).copied() {
             if live.texture != snap_layer.texture {
                 snap_contents.remove(&snap_layer.id);
@@ -2725,7 +2758,7 @@ fn screen_snapshot_content(
             continue;
         }
 
-        let Some(snap_layer) = snapshot.layers.iter().find(|layer| &layer.id == id) else {
+        let Some(snap_layer) = snap_layers.get(id) else {
             continue;
         };
         if layers.get(id).is_some_and(|live| live.texture != snap_layer.texture) {
@@ -2740,17 +2773,12 @@ fn screen_snapshot_content(
     }
 
     let mut snap_surfaces = targets.take_snapshot_surfaces(copy_id);
-    {
+    if !snap_frame.text_draws.is_empty() || snap_frame.text_layout.is_some() {
         let mut local = Accum::new(&snap_frame);
         let mut uploads = TextUploads::default();
         let mut no_gpu: Option<crate::wgpu::text_gpu::TextGpuRenderer> = None;
         let mut jobs = Vec::new();
 
-        let snap_layers: FxHashMap<&LayerId, &Layer> = snap_frame
-            .layers
-            .iter()
-            .map(|layer| (&layer.id, layer.as_ref()))
-            .collect();
         apply_text(
             ctx,
             &snap_frame,
@@ -2781,11 +2809,12 @@ fn screen_snapshot_content(
         gpu,
         pipelines,
         targets,
-        &mut snap_surfaces,
         &mut snap_contents,
         &mut snap_bases,
         writes,
         &synth,
+        &snap_layers,
+        screen_pass,
     );
     targets.put_snapshot_surfaces(copy_id, snap_surfaces);
     result
@@ -2798,22 +2827,27 @@ fn compose_group_content(
     gpu: &mut TextureCache,
     pipelines: &mut PipelineCache,
     targets: &mut TargetSet,
-    surfaces: &mut LayerSurfaces,
     contents: &mut Contents,
     bases: &mut BTreeMap<(LayerId, u64), Rc<TexRef>>,
     writes: &mut SurfaceWrites<'_>,
     group: &LayerId,
+    group_layers: &FxHashMap<&LayerId, &Layer>,
+    pass: &Pass,
 ) -> Result<Rc<TexRef>, String> {
-    let pass = frame
-        .passes
-        .iter()
-        .find(|pass| matches!(&pass.target, PassTarget::Offscreen(target) if target == group))
-        .ok_or_else(|| "gfx.copy.source.offscreen_missing".to_string())?;
-    let (width, height) = group_surface_size(frame, group);
+    let (width, height) = group_layers
+        .get(group)
+        .and_then(|layer| layer.group_size())
+        .map_or((frame.viewport.width, frame.viewport.height), |size| {
+            (size.width, size.height)
+        });
     if width == 0 || height == 0 {
         return Err("group.size.zero".to_string());
     }
-    let clear = pass.clear.unwrap_or(Clear::explicit([0, 0, 0, 0]));
+    let clear = if matches!(pass.target, PassTarget::Screen) {
+        frame.clear
+    } else {
+        pass.clear.unwrap_or(Clear::explicit([0, 0, 0, 0]))
+    };
     let target = targets
         .ensure_offscreen(ctx, group, width, height, pipelines)
         .map_err(|diag| diag.code.to_string())?;
@@ -2828,12 +2862,10 @@ fn compose_group_content(
     {
         let mut local = Accum::new(frame);
 
-        let group_layers: FxHashMap<&LayerId, &Layer> =
-            frame.layers.iter().map(|layer| (&layer.id, layer.as_ref())).collect();
         let mut planner = Planner {
             ctx,
             frame,
-            layers: &group_layers,
+            layers: group_layers,
             textures,
             gpu,
             pipelines,
@@ -2857,7 +2889,6 @@ fn compose_group_content(
         }
     }
     writes.passes.push(planned);
-    let _ = surfaces;
     Ok(Rc::new(TexRef::from_target(
         targets.offscreen(group).expect("offscreen just ensured"),
     )))
@@ -2928,13 +2959,10 @@ struct TextGroups {
     source: Option<Arc<[yu_gfx::TextDraw]>>,
     layout_target: Option<LayerId>,
     targets: BTreeMap<LayerId, TextGroup>,
-    glyphs: Vec<yu_gfx::TextGlyph>,
-    glyph_hash: rustc_hash::FxHasher,
 }
 
 impl TextGroups {
     fn prepare(&mut self, frame: &CompositorFrame) -> Option<u64> {
-        use std::hash::Hasher;
         let target = frame.text_layout.as_ref().and_then(|layout| layout.target.as_ref());
         // Retain the immutable slice, never a bare address or a script-controlled revision.
         if self.layout_target.as_ref() != target
@@ -2955,20 +2983,11 @@ impl TextGroups {
                 self.targets.entry(id.clone()).or_default();
             }
         }
-        // Layout glyphs are owned Vecs. Verify the exact prefix even for the same revision,
-        // then extend the hash only for new glyphs (including style, position and codec).
         let layout = frame.text_layout.as_ref()?;
-        if !layout.glyphs.starts_with(&self.glyphs) {
-            self.glyphs.clear();
-            self.glyph_hash = rustc_hash::FxHasher::default();
-        }
-        let tail = &layout.glyphs[self.glyphs.len()..];
-        crate::core::text::hash_glyphs(&mut self.glyph_hash, tail);
-        self.glyphs.extend_from_slice(tail);
         let mut hash = crate::core::text::layout_header(layout);
         fnv_mix(&mut hash, layout.chars as u64);
         fnv_mix(&mut hash, layout.glyphs.len() as u64);
-        fnv_mix(&mut hash, self.glyph_hash.finish());
+        fnv_mix(&mut hash, layout.glyphs.prefix_hash(layout.glyphs.len()));
         Some(hash)
     }
 }
@@ -3814,7 +3833,7 @@ mod text_group_tests {
             target: Some(id.clone()),
             origin: (0, 0),
             style: TextStyle::default(),
-            glyphs: vec![glyph.clone()],
+            glyphs: vec![glyph.clone()].into(),
             line_height: 16,
             chars: 1,
             flags_source: TextFlagsSource::TextFlag,
@@ -3825,7 +3844,10 @@ mod text_group_tests {
         let pair = signature(&mut groups, &frame);
         assert_ne!(pair, single);
         assert_eq!(pair, signature(&mut TextGroups::default(), &frame));
-        frame.text_layout.as_mut().unwrap().glyphs[0].x += 1;
+        let layout = frame.text_layout.as_mut().unwrap();
+        let mut edited: Vec<_> = layout.glyphs.iter().cloned().collect();
+        edited[0].x += 1;
+        layout.glyphs = edited.into();
         let moved = signature(&mut groups, &frame);
         assert_ne!(moved, pair);
         assert_eq!(moved, signature(&mut TextGroups::default(), &frame));

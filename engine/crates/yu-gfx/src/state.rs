@@ -133,6 +133,7 @@ fn trace_domain_call(domain: Domain, name: &str, args: &[ArgValue], frame: u64, 
 }
 struct Node {
     layer: Arc<Layer>,
+    motion_revision: u64,
     parent: Option<LayerId>,
 
     children: rustc_hash::FxHashSet<LayerId>,
@@ -251,6 +252,8 @@ pub struct GfxState {
     // Independent of the VM clock. Committing a texture prefix also changes the next frame.
     frame_revision: std::cell::Cell<u64>,
     structural_revision: std::cell::Cell<u64>,
+    z_revision: u64,
+    hit_order: std::cell::RefCell<Option<(u64, std::rc::Rc<[Arc<Layer>]>)>>,
     screen_hashes: std::cell::RefCell<ScreenHashes>,
 
     style: TextStyle,
@@ -389,7 +392,7 @@ struct TextSurface {
     page_seq: u64,
 
     applied: usize,
-    glyphs: Vec<TextGlyph>,
+    glyphs: crate::text::TextGlyphs,
 
     rev: u64,
 }
@@ -501,6 +504,8 @@ impl GfxState {
             frame: 0,
             frame_revision: std::cell::Cell::new(0),
             structural_revision: std::cell::Cell::new(0),
+            z_revision: 0,
+            hit_order: Default::default(),
             screen_hashes: Default::default(),
             style: TextStyle::default(),
             style_slots: std::array::from_fn(|_| TextStyle::default()),
@@ -906,6 +911,7 @@ impl GfxState {
     fn invalidate_frame(&self) {
         self.frame_revision.set(self.frame_revision.get().wrapping_add(1));
         self.structural_revision.set(self.frame_revision.get());
+        self.hit_order.borrow_mut().take();
         self.discard_baked();
     }
 
@@ -916,25 +922,25 @@ impl GfxState {
 
     /// Reuse a frame produced by this state only if its complete projection is still valid.
     pub fn refresh_unchanged_frame(&self, previous: &mut CompositorFrame, revision: u64) -> bool {
-        if self.frame_revision.get() != revision {
-            return false;
-        }
-        // Screen copies can generate synthetic passes on their birth frame and pin
-        // snapshot sources for one further frame. Account for skipped logical frames.
-        if previous.frame != self.frame
-            && self
-                .screen_snapshots
-                .values()
-                .any(|s| s.frame.saturating_add(1) >= previous.frame.min(self.frame))
-        {
+        if self.frame_revision.get() != revision || self.snapshot_age_changed(previous.frame) {
             return false;
         }
         previous.frame = self.frame;
         true
     }
 
-    /// Refresh the last projection of this state. Only translations and positive
-    /// opacity changes can preserve the dependency graph, ordering and pass list.
+    fn snapshot_age_changed(&self, previous: u64) -> bool {
+        // A screen copy can emit a synthetic pass on its birth frame and pin
+        // resources one more frame. Account for skipped logical frames.
+        previous != self.frame
+            && self
+                .screen_snapshots
+                .values()
+                .any(|s| s.frame.saturating_add(1) >= previous.min(self.frame))
+    }
+
+    /// Update the previous projection only when the same layers and passes are
+    /// still required. Flat sprites can also change depth without re-walking the tree.
     pub fn refresh_frame(&self, previous: &mut CompositorFrame, revision: u64) -> FrameRefresh {
         if self.refresh_unchanged_frame(previous, revision) {
             return FrameRefresh::Unchanged;
@@ -942,31 +948,66 @@ impl GfxState {
         if revision < self.structural_revision.get()
             || revision >= self.frame_revision.get()
             || self.movie_overlay.is_some()
-            || self.subtitle_overlay.is_some()
-            || !self.copy_log.is_empty()
-            || !self.image_log.is_empty()
-            || !self.screen_snapshots.is_empty()
-            || previous
-                .layers
-                .iter()
-                .any(|layer| layer.transition.is_some() || layer.mask.is_some() || !layer.parts.is_empty())
+            || self.snapshot_age_changed(previous.frame)
+            || (self.subtitle_overlay.is_some() && self.nodes.contains_key(b":/SUBTITLE".as_slice()))
         {
             return FrameRefresh::Rebuild;
         }
-        // A transition may use another layer's position for its mask. Do not
-        // mutate any part of the old projection until eligibility is known.
-        if previous
-            .passes
-            .iter()
-            .flat_map(|pass| &pass.ops)
-            .any(|op| !matches!(op, Op::Layer(_) | Op::Group(_)))
+        let reorder = self.z_revision > revision;
+        if reorder {
+            // The global sort is only equivalent to painter order for direct
+            // siblings. Never reorder nested subtrees, generated ops or subtitles.
+            let [pass] = previous.passes.as_slice() else {
+                return FrameRefresh::Rebuild;
+            };
+            if self.subtitle_overlay.is_some()
+                || pass.target != PassTarget::Screen
+                || !pass.ops.iter().all(|op| {
+                    matches!(op, Op::Layer(l)
+                    if self.nodes.get(&l.id).and_then(|n| n.parent.as_ref()).is_some_and(|p| self.is_main_group(p)))
+                })
+            {
+                return FrameRefresh::Rebuild;
+            }
+        }
+        // Baked copies and image operations leave history in the logs. Only
+        // live texture passes require replay and pending-bake bookkeeping.
+        let moved = |id: &LayerId| self.nodes.get(id).is_some_and(|n| n.motion_revision > revision);
+        for pass in &previous.passes {
+            if matches!(pass.target, PassTarget::Texture(_)) {
+                return FrameRefresh::Rebuild;
+            }
+            for op in &pass.ops {
+                match op {
+                    Op::Layer(layer) if layer.parts.is_empty() && layer.mask.is_none() => {}
+                    Op::Group(group) if group.layer.mask.is_none() => {}
+                    Op::Image(_) | Op::Copy(_) => return FrameRefresh::Rebuild,
+                    _ => {
+                        let mut affected = false;
+                        Self::for_each_op_layer(op, |id| affected |= moved(id));
+                        if affected {
+                            return FrameRefresh::Rebuild;
+                        }
+                    }
+                }
+            }
+        }
+        // Failed copies may keep a different texture on the projected layer.
+        if !self.copy_log.is_empty()
+            && previous.layers.iter().any(|layer| {
+                self.nodes
+                    .get(&layer.id)
+                    .is_some_and(|n| n.motion_revision > revision && layer.texture != n.layer.texture)
+            })
         {
             return FrameRefresh::Rebuild;
         }
         let mut changed = false;
         let mut update = |layer: &mut Arc<Layer>| {
-            let current = &self.nodes[&layer.id].layer;
-            if !Arc::ptr_eq(layer, current) {
+            // A fixed subtitle is synthetic. Changes to it invalidate the projection.
+            let Some(node) = self.nodes.get(&layer.id) else { return };
+            let current = &node.layer;
+            if node.motion_revision > revision && !Arc::ptr_eq(layer, current) {
                 changed |= **layer != **current;
                 *layer = Arc::clone(current);
             }
@@ -979,12 +1020,23 @@ impl GfxState {
             match op {
                 Op::Layer(layer) => update(layer),
                 Op::Group(group) => update(&mut group.layer),
-                _ => unreachable!(),
+                _ => {} // No moving dependencies, checked above.
             }
         }
         previous.frame = self.frame;
         if !changed {
             return FrameRefresh::Unchanged;
+        }
+        if reorder {
+            let cmp = |a: &Arc<Layer>, b: &Arc<Layer>| (a.z, a.seq, &a.id).cmp(&(b.z, b.seq, &b.id));
+            previous.layers.sort_unstable_by(cmp);
+            if let Some(active) = previous.active_layers.as_mut() {
+                active.sort_unstable_by(cmp);
+            }
+            previous.passes[0].ops.sort_unstable_by(|a, b| match (a, b) {
+                (Op::Layer(a), Op::Layer(b)) => cmp(a, b),
+                _ => unreachable!("only direct image layers are sorted"),
+            });
         }
         self.last_screen_key.set(Some(self.screen_contract_key(
             &previous.passes,
@@ -2416,19 +2468,37 @@ impl GfxState {
     }
 
     fn sample_beneath(&self, top: &Layer, mx: i64, my: i64, sampler: &mut dyn TextureSampler) -> Option<[u8; 4]> {
-        let mut beneath: Vec<&Layer> = self
-            .nodes
-            .values()
-            .map(|n| n.layer.as_ref())
-            .filter(|l| {
-                l.visible
-                    && (l.z, l.seq) < (top.z, top.seq)
-                    && l.id != top.id
-                    && matches!(l.kind, LayerKind::Image { .. })
-            })
-            .collect();
-        beneath.sort_by(|a, b| (b.z, b.seq).cmp(&(a.z, a.seq)));
-        for l in beneath {
+        // Keep a sorted read-only view for repeated pixel queries. Structural
+        // changes drop the view, motion only refreshes its layer references.
+        let order = {
+            let mut slot = self.hit_order.borrow_mut();
+            let revision = self.frame_revision.get();
+            let (cached_rev, images) = slot.get_or_insert_with(|| {
+                let mut images: Vec<_> = self
+                    .nodes
+                    .values()
+                    .filter(|n| n.layer.visible && matches!(n.layer.kind, LayerKind::Image { .. }))
+                    .map(|n| Arc::clone(&n.layer))
+                    .collect();
+                images.sort_by_key(|l| std::cmp::Reverse((l.z, l.seq)));
+                (revision, std::rc::Rc::from(images))
+            });
+            if *cached_rev != revision {
+                for image in std::rc::Rc::make_mut(images) {
+                    let node = &self.nodes[&image.id];
+                    if node.motion_revision > *cached_rev {
+                        *image = Arc::clone(&node.layer);
+                    }
+                }
+                *cached_rev = revision;
+            }
+            std::rc::Rc::clone(images)
+        };
+        let first = order.partition_point(|l| (l.z, l.seq) >= (top.z, top.seq));
+        for l in &order[first..] {
+            if l.id == top.id {
+                continue;
+            }
             let x0 = l.transform.x.floor() as i64;
             let y0 = l.transform.y.floor() as i64;
 
@@ -2448,18 +2518,16 @@ impl GfxState {
                 _ => None,
             };
             let asset_snapshot = snapshot_file.is_some();
-            let texture = match snapshot_file {
-                Some(key) => TextureRef::Asset(key),
-                None => l.texture.clone(),
-            };
+            let snapshot = snapshot_file.map(TextureRef::Asset);
+            let texture = snapshot.as_ref().unwrap_or(&l.texture);
             let sampled_size = std::cell::OnceCell::new();
-            let mut texture_size = || *sampled_size.get_or_init(|| sampler.size(&texture));
+            let mut texture_size = || *sampled_size.get_or_init(|| sampler.size(texture));
             let display = l
                 .display_rect
                 .and_then(|id| self.snapshot_display_size(id))
                 .or_else(|| l.image_size())
                 .or_else(&mut texture_size)
-                .or_else(|| match &texture {
+                .or_else(|| match texture {
                     TextureRef::Asset(key) => self.asset_sizes.get(key).copied(),
                     _ => None,
                 });
@@ -2489,7 +2557,7 @@ impl GfxState {
                     _ => (lx, ly),
                 },
             };
-            if let Some(px) = sampler.sample(&texture, tx, ty) {
+            if let Some(px) = sampler.sample(texture, tx, ty) {
                 if px != [0, 0, 0, 0] {
                     return Some(px);
                 }
@@ -3481,14 +3549,26 @@ impl GfxState {
         layer.z = z;
         // A compacted image log may still have a baked prefix keyed by opacity.
         let changes_prefix = alpha != prev_alpha && self.baked_images.borrow().contains_key(&layer.id);
-        if (alpha > 0) != (prev_alpha > 0) || z != prev_z {
-            let layer_id = node.layer.id.clone();
-            self.invalidate_order(&layer_id);
-        }
-        if visible == prev_visible && z == prev_z && prev_alpha > 0 && alpha > 0 && !changes_prefix {
+        if visible == prev_visible
+            && prev_alpha > 0
+            && alpha > 0
+            && !changes_prefix
+            && (z == prev_z || (node.children.is_empty() && !layer.is_group()))
+        {
             self.frame_revision.set(self.frame_revision.get().wrapping_add(1));
+            node.motion_revision = self.frame_revision.get();
+            if z != prev_z {
+                let id = node.layer.id.clone();
+                self.z_revision = self.frame_revision.get();
+                self.hit_order.get_mut().take();
+                self.invalidate_order(&id);
+            }
             self.discard_baked();
         } else {
+            if (alpha > 0) != (prev_alpha > 0) || z != prev_z {
+                let layer_id = node.layer.id.clone();
+                self.invalidate_order(&layer_id);
+            }
             self.invalidate_frame();
         }
         true
@@ -6080,6 +6160,7 @@ impl GfxState {
             w0,
             Node {
                 layer: Arc::new(layer),
+                motion_revision: 0,
                 parent: None,
                 children: rustc_hash::FxHashSet::default(),
                 order: std::cell::RefCell::new(None),
@@ -6191,6 +6272,7 @@ impl GfxState {
             path.clone(),
             Node {
                 layer: Arc::new(layer),
+                motion_revision: 0,
                 parent: parent.clone(),
                 children: rustc_hash::FxHashSet::default(),
                 order: std::cell::RefCell::new(None),
@@ -6341,46 +6423,36 @@ impl GfxState {
             })
             .collect();
 
-        loop {
-            let live: rustc_hash::FxHashSet<CopyId> = self
-                .copy_log
-                .iter()
-                .zip(&keep)
-                .filter(|(_, keep)| **keep)
-                .map(|(copy, _)| copy.id)
-                .collect();
-            let mut needed: rustc_hash::FxHashSet<CopyId> = rustc_hash::FxHashSet::default();
-
-            for image in &self.image_log {
-                if let Some(TextureRef::Snapshot(id)) = &image.source_texture {
-                    needed.insert(*id);
+        // Seed the roots once, then visit each retained copy at most once. A
+        // screen snapshot contributes edges only while its owning copy is live.
+        let indices: FxHashMap<_, _> = self.copy_log.iter().enumerate().map(|(i, op)| (op.id, i)).collect();
+        let mut work: Vec<usize> = keep
+            .iter()
+            .enumerate()
+            .filter_map(|(i, &root)| root.then_some(i))
+            .collect();
+        let mut follow = |id: &CopyId, work: &mut Vec<usize>| {
+            if let Some(&i) = indices.get(id) {
+                if !keep[i] {
+                    keep[i] = true;
+                    work.push(i);
                 }
             }
-            for (copy, keep) in self.copy_log.iter().zip(&keep) {
-                if !*keep {
-                    continue;
-                }
-                if let Some(TextureRef::Snapshot(id)) = &copy.source_texture {
-                    needed.insert(*id);
-                }
+        };
+        for image in &self.image_log {
+            if let Some(TextureRef::Snapshot(id)) = &image.source_texture {
+                follow(id, &mut work);
             }
-
-            if !self.screen_snapshots.is_empty() {
-                for (id, snapshot) in &self.screen_snapshots {
-                    if live.contains(id) {
-                        needed.extend(snapshot.snapshot_textures.iter().copied());
-                    }
-                }
+        }
+        while let Some(i) = work.pop() {
+            let op = &self.copy_log[i];
+            if let Some(TextureRef::Snapshot(id)) = &op.source_texture {
+                follow(id, &mut work);
             }
-            let mut changed = false;
-            for (copy, keep) in self.copy_log.iter().zip(&mut keep) {
-                if !*keep && needed.contains(&copy.id) {
-                    *keep = true;
-                    changed = true;
+            if let Some(snapshot) = self.screen_snapshots.get(&op.id) {
+                for id in &snapshot.snapshot_textures {
+                    follow(id, &mut work);
                 }
-            }
-            if !changed {
-                break;
             }
         }
         let mut index = 0usize;
@@ -7894,18 +7966,7 @@ fn hash_text_layout(h: &mut impl Hasher, layout: &crate::text::TextLayoutFrame) 
     layout.origin.hash(h);
     layout.style.hash(h);
     layout.glyphs.len().hash(h);
-    for glyph in &layout.glyphs {
-        glyph.bytes.hash(h);
-        glyph.codec.hash(h);
-        glyph.full.hash(h);
-        glyph.x.hash(h);
-        glyph.y.hash(h);
-        glyph.width.hash(h);
-        glyph.height.hash(h);
-        glyph.style.hash(h);
-        glyph.draw_mode.hash(h);
-        glyph.bno.hash(h);
-    }
+    layout.glyphs.prefix_hash(layout.glyphs.len()).hash(h);
     layout.line_height.hash(h);
     layout.chars.hash(h);
 }
@@ -8567,6 +8628,37 @@ mod snapshot_index_tests {
     }
 
     #[test]
+    fn prune_copy_log_follows_live_chains_and_drops_orphans() {
+        let mut state = state();
+        let dest = LayerId::new(b":/W0/removed");
+        for seq in 1..=128 {
+            state.push_copy_log(CopyOp {
+                seq,
+                id: CopyId(seq),
+                kind: CopyKind::Copy,
+                source: CopySource::Layer(dest.clone()),
+                source_texture: Some(TextureRef::Snapshot(CopyId(seq - 1))),
+                dest_texture_before: None,
+                blank_if_source_missing: false,
+                texts: Vec::new(),
+                dest: dest.clone(),
+                region: CopyRegion::Full,
+                timing: CopyTiming::CommandCurrent,
+                status: OpStatus::Executable,
+            });
+        }
+        state.push_image_log(snapshot_image_op(129, &dest, CopyId(120)));
+        state.prune_copy_log(|_| true);
+        assert_eq!(state.copy_log.len(), 120);
+        assert!(state.copy_log.iter().enumerate().all(|(i, c)| c.id.0 == i as u64 + 1));
+        state.image_log.clear();
+        state.prune_copy_log(|op| op.id != CopyId(17));
+        assert_eq!(state.copy_log.len(), 17);
+        state.prune_copy_log(|_| true);
+        assert!(state.copy_log.is_empty());
+    }
+
+    #[test]
     fn cgend_prunes_logs_once_at_frame_end() {
         let mut state = state();
         let path = LayerId::new(b"tmp".to_vec());
@@ -8796,6 +8888,49 @@ mod alpha_zero_leaf_tests {
     }
 
     #[test]
+    fn penetrating_hit_cache_tracks_motion_reordering_and_removal() {
+        struct Sample;
+        impl TextureSampler for Sample {
+            fn size(&mut self, _: &TextureRef) -> Option<SizeU32> {
+                None
+            }
+            fn sample(&mut self, _: &TextureRef, _: i64, _: i64) -> Option<[u8; 4]> {
+                None
+            }
+        }
+        let mut state = state();
+        state.cg_names = ["ID", "X", "Z"]
+            .into_iter()
+            .map(|v| Some(std::rc::Rc::from(v)))
+            .collect();
+        let top = add(&mut state, "TOP", 256, 10);
+        let a = add(&mut state, "A", 256, 2);
+        let b = add(&mut state, "B", 256, 3);
+        Arc::make_mut(&mut state.nodes.get_mut(&a).unwrap().layer).fill = Some([1, 0, 0, 255]);
+        Arc::make_mut(&mut state.nodes.get_mut(&b).unwrap().layer).fill = Some([2, 0, 0, 255]);
+        let hit = |state: &GfxState| {
+            state
+                .sample_beneath(state.layer(&top).unwrap(), 2, 2, &mut Sample)
+                .map(|px| px[0])
+        };
+        assert_eq!(hit(&state), Some(2));
+        state.apply_cg_parts(b"B", None, &[ArgValue::new(1, Value::Int(10))], 1, None, None);
+        assert_eq!(hit(&state), Some(1));
+        state.apply_cg_parts(
+            b"B",
+            None,
+            &[ArgValue::new(1, Value::Int(0)), ArgValue::new(2, Value::Int(1))],
+            2,
+            None,
+            None,
+        );
+        assert_eq!(hit(&state), Some(1));
+        state.remove_subtree(&a);
+        state.invalidate_frame();
+        assert_eq!(hit(&state), Some(2));
+    }
+
+    #[test]
     fn onmouse_rejects_outside_display_before_sampling_and_scales_hits() {
         #[derive(Default)]
         struct Probe {
@@ -8878,6 +9013,29 @@ mod alpha_zero_leaf_tests {
     }
 
     #[test]
+    fn depth_refresh_preserves_ties_and_rejects_nested_groups() {
+        let mut state = state();
+        state.cg_names = ["ID", "Z"].into_iter().map(|n| Some(std::rc::Rc::from(n))).collect();
+        for i in 0..12 {
+            add(&mut state, &format!("L{i}"), 256, i % 4);
+        }
+        let mut frame = state.frame();
+        for (i, z) in [10, -30, 3, 1, 0, 9, 0].into_iter().enumerate() {
+            let revision = state.frame_revision();
+            state.apply_cg_parts(b"L0", None, &[ArgValue::new(1, Value::Int(z))], i as u64, None, None);
+            assert_eq!(state.refresh_frame(&mut frame, revision), FrameRefresh::Updated);
+            let key = state.last_screen_key.get();
+            assert_eq!(frame, state.frame());
+            assert_eq!(key, state.last_screen_key.get());
+        }
+        add(&mut state, "Nested/L", 256, 10);
+        let mut frame = state.frame();
+        let revision = state.frame_revision();
+        state.apply_cg_parts(b"L0", None, &[ArgValue::new(1, Value::Int(100))], 8, None, None);
+        assert_eq!(state.refresh_frame(&mut frame, revision), FrameRefresh::Rebuild);
+    }
+
+    #[test]
     fn z_change_reorders_cached_children() {
         let mut state = state();
         let a = add(&mut state, "A", 256, 0);
@@ -8912,6 +9070,54 @@ mod alpha_zero_leaf_tests {
         state.apply_cg_parts(b"A", None, &[ArgValue::new(1, Value::Int(128))], 1, None, None);
         assert_eq!(state.refresh_frame(&mut previous, revision), FrameRefresh::Rebuild);
         assert!(state.frame().image_prefixes.is_empty());
+    }
+
+    #[test]
+    fn motion_ignores_baked_copy_history_and_stable_subtitles() {
+        let mut state = state();
+        state.cg_names = ["ID", "X"].into_iter().map(|s| Some(std::rc::Rc::from(s))).collect();
+        let moving = add(&mut state, "A", 256, 1);
+        let source = add(&mut state, "B", 256, 2);
+        let dest = add(&mut state, "C", 256, 3);
+        Arc::make_mut(&mut state.nodes.get_mut(&dest).unwrap().layer).texture = TextureRef::Snapshot(CopyId(1));
+        state.push_copy_log(CopyOp {
+            seq: 1,
+            id: CopyId(1),
+            kind: CopyKind::Copy2,
+            source: CopySource::Layer(source),
+            source_texture: Some(TextureRef::SolidBlack1x1),
+            dest_texture_before: None,
+            blank_if_source_missing: false,
+            texts: Vec::new(),
+            dest,
+            region: CopyRegion::Full,
+            timing: CopyTiming::CommandCurrent,
+            status: OpStatus::Executable,
+        });
+        state.set_subtitle_overlay(Some(SubtitleOverlay {
+            asset: b":subtitle/current".to_vec(),
+            rect: crate::RectI {
+                x: 0,
+                y: 20,
+                width: 100,
+                height: 30,
+            },
+        }));
+        let mut previous = state.frame();
+        let revision = state.frame_revision();
+        state.apply_cg_parts(b"A", None, &[ArgValue::new(1, Value::Int(9))], 1, None, None);
+        assert_eq!(state.refresh_frame(&mut previous, revision), FrameRefresh::Rebuild);
+        let _ = state.frame();
+        state.commit_baked(&[]);
+        let mut previous = state.frame();
+        let revision = state.frame_revision();
+        state.apply_cg_parts(b"A", None, &[ArgValue::new(1, Value::Int(12))], 2, None, None);
+        assert_eq!(state.refresh_frame(&mut previous, revision), FrameRefresh::Updated);
+        assert_eq!(state.layer(&moving).unwrap().transform.x, 12.0);
+        assert_eq!(previous, state.frame());
+        let revision = state.frame_revision();
+        state.set_subtitle_overlay(None);
+        assert_eq!(state.refresh_frame(&mut previous, revision), FrameRefresh::Rebuild);
     }
 
     #[test]
@@ -8952,10 +9158,11 @@ mod alpha_zero_leaf_tests {
             assert_eq!(key, state.last_screen_key.get());
             revision = state.frame_revision();
         }
-        // A z-order or visibility change must invalidate even if followed by a move.
+        // Reordering two flat siblings must also account for a subsequent move.
         state.apply_cg_parts(b"B", None, &[ArgValue::new(3, Value::Int(-1))], 40, None, None);
         state.apply_cg_parts(b"A", None, &[ArgValue::new(1, Value::Int(3))], 40, None, None);
-        assert_eq!(state.refresh_frame(&mut cached, revision), FrameRefresh::Rebuild);
+        assert_eq!(state.refresh_frame(&mut cached, revision), FrameRefresh::Updated);
+        assert_eq!(cached, state.frame());
         revision = state.frame_revision();
         cached = state.frame();
         state.apply_cg_parts(b"A", None, &[ArgValue::new(2, Value::Int(0))], 41, None, None);

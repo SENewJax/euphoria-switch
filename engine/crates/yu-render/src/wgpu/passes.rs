@@ -118,7 +118,7 @@ pub(crate) struct FramePlan {
     pub passes: Vec<PlannedPass>,
     pub vertices: Vec<Vertex>,
     // Survives clear(), but never holds texture handles or layer allocations alive.
-    pub sprites: Vec<SpritePass>,
+    pub sprites: SpriteCache,
 
     pub transition_bind_groups: Vec<wgpu::BindGroup>,
 
@@ -132,6 +132,39 @@ pub(crate) struct FramePlan {
     pub textures: std::collections::BTreeMap<u64, wgpu::Texture>,
 
     pub text_jobs: Vec<crate::wgpu::text_gpu::TextGpuJob>,
+}
+
+#[derive(Default)]
+pub(crate) struct SpriteCache {
+    pub screen: SpritePass,
+    pub groups: FxHashMap<LayerId, SpritePass>,
+}
+
+/// Only one normal pass may own a retained target. A group/screen copy can
+/// already have rendered into that target during texture planning. Neither
+/// case invalidates the cached pixels of an unrelated group.
+pub(crate) fn reusable_groups<'a>(
+    frame: &'a CompositorFrame,
+    earlier: &[PlannedPass],
+) -> rustc_hash::FxHashSet<&'a LayerId> {
+    let mut unique = rustc_hash::FxHashSet::default();
+    let mut repeated = rustc_hash::FxHashSet::default();
+    for pass in &frame.passes {
+        if let yu_gfx::PassTarget::Offscreen(id) = &pass.target {
+            if !unique.insert(id) {
+                repeated.insert(id);
+            }
+        }
+    }
+    for id in repeated {
+        unique.remove(id);
+    }
+    for pass in earlier {
+        if let Some(PlannedTarget::Offscreen(id)) = &pass.target {
+            unique.remove(id);
+        }
+    }
+    unique
 }
 
 struct Sprite {

@@ -725,9 +725,7 @@ pub struct Engine {
     vm: Option<Vm>,
     state: Option<Rc<RefCell<GfxState>>>,
 
-    text_applied: usize,
-    text_page_seq: u64,
-    text_layer_seq: Vec<u8>,
+    text_frame: yu_rt::text::TextFrame,
 
     sound: Option<Arc<Mutex<SoundState>>>,
 
@@ -1071,9 +1069,7 @@ impl Engine {
             uif,
             vm: Some(vm),
             state: Some(state),
-            text_applied: 0,
-            text_page_seq: 0,
-            text_layer_seq: Vec::new(),
+            text_frame: yu_rt::text::TextFrame::default(),
             sound,
             save_host,
             sound_diags: Vec::new(),
@@ -1648,12 +1644,12 @@ impl Engine {
         }
 
         {
-            let layer = vm.text_layer_id().to_vec();
+            let layer = vm.text_layer_id();
             let size = self.state.as_ref().and_then(|state| {
                 if layer.is_empty() {
                     None
                 } else {
-                    state.borrow().text_layer_surface(&layer)
+                    state.borrow().text_layer_surface(layer)
                 }
             });
             vm.set_text_window(size);
@@ -1703,21 +1699,11 @@ impl Engine {
         }
         self.frame = self.frame.saturating_add(1);
 
-        let events = vm.take_events();
-        self.events_drained += events.len() as u64;
-
-        let text_frame = if vm.text_output_mode() == 1 {
-            let same =
-                vm.text_layer_id() == self.text_layer_seq.as_slice() && vm.text_page_clear_seq() == self.text_page_seq;
-            let since = if same { self.text_applied } else { 0 };
-            let frame = vm.text_frame(since);
-            self.text_applied = frame.total_steps;
-            self.text_page_seq = frame.page_clear_seq;
-            self.text_layer_seq = frame.layer_id.clone();
-            Some(frame)
-        } else {
-            None
-        };
+        self.events_drained += vm.discard_events() as u64;
+        let show_text = vm.text_output_mode() == 1;
+        if show_text {
+            vm.update_text_frame(&mut self.text_frame);
+        }
 
         let warp = vm.input_state_mut().take_cursor_warp();
         let (cursor_x, cursor_y) = vm.input().cursor();
@@ -1792,13 +1778,10 @@ impl Engine {
                 .as_ref()
                 .ok_or_else(|| Failure::runtime("engine not started"))?;
             let mut gfx = state.borrow_mut();
-            match text_frame {
-                Some(frame) => {
-                    gfx.apply_text_frame(&frame);
-                }
-                None => {
-                    gfx.clear_text_pending();
-                }
+            if show_text {
+                gfx.apply_text_frame(&self.text_frame);
+            } else {
+                gfx.clear_text_pending();
             }
         }
         let t_after_text = tick_started.elapsed();
@@ -3013,6 +2996,7 @@ impl Engine {
         self.tick_history.clear();
         self.render_history.clear();
         self.events_drained = 0;
+        self.text_frame = yu_rt::text::TextFrame::default();
         self.sound_diags.clear();
         self.sound_diags_dropped = 0;
         self.drained_diags = 0;
@@ -3024,6 +3008,7 @@ impl Engine {
 
         let mut restart_opts = self.opts.clone();
         restart_opts.with_icon = false;
+        self.project.reset_pack_sources();
         let BootBundle {
             vm,
             state,
@@ -3193,6 +3178,10 @@ struct VfsSoundLoader {
 }
 
 impl SoundLoader for VfsSoundLoader {
+    fn can_reuse_pcm(&self, name: &[u8]) -> bool {
+        yu_vfs::LookupKey::new(name, CODEC).is_ok_and(|key| self.source.is_packed(&key))
+    }
+
     fn load(&self, name: &[u8]) -> Result<Option<Vec<u8>>, yu_log::Diag> {
         let key = yu_vfs::LookupKey::new(name, CODEC).map_err(|d| {
             yu_sound::error::recoverable(yu_sound::error::code::FILE_READ, format!("invalid sound path: {d}"))

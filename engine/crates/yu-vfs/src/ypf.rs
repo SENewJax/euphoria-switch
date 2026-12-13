@@ -8,7 +8,7 @@ use std::fs::File;
 use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex, TryLockError};
 use yu_log::{code, Boundary, Diag};
 
 pub const YPF_MAGIC: [u8; 4] = *b"YPF\0";
@@ -596,6 +596,10 @@ pub struct YpfSource {
     lookup_ci: HashMap<Vec<u8>, Option<usize>>,
     tree: DirTree,
     file: Mutex<File>,
+    // Independent cursors only for archives with concurrent readers. Cloning
+    // a File would share the original file offset on several platforms.
+    additional_files: [Mutex<Option<File>>; 3],
+    modified: Option<std::time::SystemTime>,
     warnings: Vec<Diag>,
 
     checksum_policy: ChecksumPolicy,
@@ -615,7 +619,9 @@ impl YpfSource {
     ) -> Result<Self, Diag> {
         let path = path.as_ref().to_path_buf();
         let mut file = File::open(&path).map_err(|e| io_error(&path, e))?;
-        let total_len = file.metadata().map_err(|e| io_error(&path, e))?.len();
+        let meta = file.metadata().map_err(|e| io_error(&path, e))?;
+        let total_len = meta.len();
+        let modified = meta.modified().ok();
 
         let mut magic = [0u8; 4];
         file.read_exact(&mut magic).map_err(|e| {
@@ -693,6 +699,8 @@ impl YpfSource {
                 lookup_ci: HashMap::new(),
                 tree: DirTree::new(),
                 file: Mutex::new(file),
+                additional_files: Default::default(),
+                modified,
                 warnings: Vec::new(),
                 checksum_policy,
                 loose_warned: AtomicBool::new(false),
@@ -779,6 +787,8 @@ impl YpfSource {
             lookup_ci,
             tree,
             file: Mutex::new(file),
+            additional_files: Default::default(),
+            modified,
             warnings,
             checksum_policy,
             loose_warned: AtomicBool::new(false),
@@ -830,24 +840,55 @@ impl YpfSource {
         &self.path
     }
 
-    fn read_stored(&self, entry: &YpfEntryInfo) -> Result<Vec<u8>, Diag> {
-        let mut file = self.file.lock().map_err(|_| {
-            Diag::fatal(code::vfs::IO, Boundary::Data)
-                .at_data(entry.name.clone(), entry.data_offset)
-                .with_detail("ypf file mutex poisoned")
-        })?;
-        file.seek(SeekFrom::Start(self.base_offset + entry.data_offset))
-            .map_err(|e| io_error(&self.path, e))?;
-        let mut raw = vec![0u8; entry.compressed_size as usize];
-        file.read_exact(&mut raw).map_err(|e| {
-            Diag::fatal(code::vfs::YPF_BAD_ENTRY, Boundary::Data)
-                .at_data(entry.name.clone(), entry.data_offset)
-                .with_detail(format!(
-                    "payload read failed ({} bytes at {:#x}): {e}",
-                    entry.compressed_size, entry.data_offset
-                ))
-        })?;
-        Ok(raw)
+    /// A project can reuse its parsed immutable index across mounts. Replacing
+    /// a pack with a different length or timestamp requires a fresh parse.
+    pub fn matches_file(&self, metadata: &std::fs::Metadata) -> bool {
+        self.base_offset + self.header.file_len == metadata.len() && self.modified == metadata.modified().ok()
+    }
+
+    fn read_stored(&self, entry: &YpfEntryInfo, len: usize) -> Result<Vec<u8>, Diag> {
+        let mut bytes = vec![0; len];
+        let read = |file: &mut File, buf: &mut [u8]| {
+            file.seek(SeekFrom::Start(self.base_offset + entry.data_offset))
+                .map_err(|e| io_error(&self.path, e))?;
+            file.read_exact(buf).map_err(|e| {
+                Diag::fatal(code::vfs::YPF_BAD_ENTRY, Boundary::Data)
+                    .at_data(entry.name.clone(), entry.data_offset)
+                    .with_detail(format!(
+                        "payload read failed ({len} bytes at {:#x}): {e}",
+                        entry.data_offset
+                    ))
+            })
+        };
+        match self.file.try_lock() {
+            Ok(mut file) => read(&mut file, &mut bytes)?,
+            Err(TryLockError::WouldBlock) => {
+                for slot in &self.additional_files {
+                    let Ok(mut spare) = slot.try_lock() else { continue };
+                    if spare.is_none() {
+                        // File descriptor pressure must not turn a readable pack
+                        // into an asset failure. Fall back to the original handle.
+                        let Ok(f) = File::open(&self.path) else { break };
+                        if !f.metadata().is_ok_and(|m| self.matches_file(&m)) {
+                            break;
+                        }
+                        *spare = Some(f);
+                    }
+                    read(spare.as_mut().expect("cursor initialized"), &mut bytes)?;
+                    return Ok(bytes);
+                }
+                let mut file = self.file.lock().map_err(|_| self.poisoned_reader(entry))?;
+                read(&mut file, &mut bytes)?;
+            }
+            Err(TryLockError::Poisoned(_)) => return Err(self.poisoned_reader(entry)),
+        }
+        Ok(bytes)
+    }
+
+    fn poisoned_reader(&self, entry: &YpfEntryInfo) -> Diag {
+        Diag::fatal(code::vfs::IO, Boundary::Data)
+            .at_data(entry.name.clone(), entry.data_offset)
+            .with_detail("ypf file mutex poisoned")
     }
 
     fn verify_payload_hash(&self, entry: &YpfEntryInfo, stored: &[u8]) -> Result<(), Diag> {
@@ -923,13 +964,36 @@ impl std::fmt::Debug for YpfSource {
     }
 }
 
+impl DataSource for Arc<YpfSource> {
+    fn open(&self, path: &LookupKey) -> Result<Vec<u8>, Diag> {
+        self.as_ref().open(path)
+    }
+    fn open_prefix(&self, path: &LookupKey, max: usize) -> Result<Vec<u8>, Diag> {
+        self.as_ref().open_prefix(path, max)
+    }
+    fn exists(&self, path: &LookupKey) -> bool {
+        self.as_ref().exists(path)
+    }
+    fn is_packed(&self, path: &LookupKey) -> bool {
+        self.as_ref().is_packed(path)
+    }
+    fn list(&self, path: &LookupKey) -> Result<Vec<Entry>, Diag> {
+        self.as_ref().list(path)
+    }
+    fn source_name(&self) -> &str {
+        self.as_ref().source_name()
+    }
+}
+
 impl DataSource for YpfSource {
     fn open_prefix(&self, path: &LookupKey, max: usize) -> Result<Vec<u8>, Diag> {
         let Some(idx) = self.entry_index(path) else {
             return Err(missing(path, self.source_name()));
         };
         let entry = &self.entries[idx];
-        if entry.compressed || max >= entry.compressed_size as usize {
+        // The archive checksum covers the entire stored entry. A strict mount
+        // must not let a corrupt upper layer through just because this is a probe.
+        if self.checksum_policy == ChecksumPolicy::Strict || entry.compressed || max >= entry.compressed_size as usize {
             let mut bytes = self.open(path)?;
             bytes.truncate(max);
             return Ok(bytes);
@@ -942,23 +1006,7 @@ impl DataSource for YpfSource {
                     entry.compressed_size, entry.uncompressed_size
                 )));
         }
-        let mut file = self.file.lock().map_err(|_| {
-            Diag::fatal(code::vfs::IO, Boundary::Data)
-                .at_data(entry.name.clone(), entry.data_offset)
-                .with_detail("ypf file mutex poisoned")
-        })?;
-        file.seek(SeekFrom::Start(self.base_offset + entry.data_offset))
-            .map_err(|e| io_error(&self.path, e))?;
-        let mut raw = vec![0u8; max];
-        file.read_exact(&mut raw).map_err(|e| {
-            Diag::fatal(code::vfs::YPF_BAD_ENTRY, Boundary::Data)
-                .at_data(entry.name.clone(), entry.data_offset)
-                .with_detail(format!(
-                    "payload prefix read failed ({max} of {} bytes at {:#x}): {e}",
-                    entry.compressed_size, entry.data_offset
-                ))
-        })?;
-        Ok(raw)
+        self.read_stored(entry, max)
     }
 
     fn open(&self, path: &LookupKey) -> Result<Vec<u8>, Diag> {
@@ -966,7 +1014,7 @@ impl DataSource for YpfSource {
             return Err(missing(path, self.source_name()));
         };
         let entry = &self.entries[idx];
-        let raw = self.read_stored(entry)?;
+        let raw = self.read_stored(entry, entry.compressed_size as usize)?;
         self.verify_payload_hash(entry, &raw)?;
 
         if entry.compressed {
@@ -986,6 +1034,10 @@ impl DataSource for YpfSource {
 
     fn exists(&self, path: &LookupKey) -> bool {
         self.entry_index(path).is_some()
+    }
+
+    fn is_packed(&self, path: &LookupKey) -> bool {
+        self.exists(path) && self.path.metadata().is_ok_and(|m| self.matches_file(&m))
     }
 
     fn list(&self, path: &LookupKey) -> Result<Vec<Entry>, Diag> {
@@ -1970,6 +2022,12 @@ mod tests {
         let key = LookupKey::new(name, Codec::Cp932).unwrap();
         assert_eq!(source.open(&key).unwrap(), payload);
         assert_eq!(source.header().data_start, data_start);
+        assert!(source.additional_files.iter().all(|f| f.lock().unwrap().is_none()));
+        let primary = source.file.lock().unwrap();
+        assert_eq!(source.open(&key).unwrap(), payload);
+        assert!(source.additional_files[0].lock().unwrap().is_some());
+        drop(primary);
+        assert_eq!(source.open_prefix(&key, 1).unwrap(), &payload[..1]);
 
         fs::remove_dir_all(&dir).ok();
     }

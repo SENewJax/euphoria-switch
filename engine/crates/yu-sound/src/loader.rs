@@ -2,6 +2,10 @@ use yu_log::Diag;
 
 pub trait SoundLoader: Send {
     fn load(&self, name: &[u8]) -> Result<Option<Vec<u8>>, Diag>;
+
+    fn can_reuse_pcm(&self, _name: &[u8]) -> bool {
+        false
+    }
 }
 
 #[derive(Default)]
@@ -20,6 +24,10 @@ impl MemoryLoader {
 }
 
 impl SoundLoader for MemoryLoader {
+    fn can_reuse_pcm(&self, name: &[u8]) -> bool {
+        self.files.contains_key(name)
+    }
+
     fn load(&self, name: &[u8]) -> Result<Option<Vec<u8>>, Diag> {
         Ok(self.files.get(name).cloned())
     }
