@@ -73,6 +73,7 @@ pub struct WgpuRenderOutput {
 }
 
 pub struct StreamingFrameOutput {
+    /// CPU fallback only. Use WgpuRenderer::read_screen_now for the current frame's pixels.
     pub surface: Arc<Surface>,
     pub report: RenderReport,
     pub stats: GpuStats,
@@ -91,6 +92,31 @@ pub enum ScaleFilter {
 struct VertexBufferSlot {
     buffer: wgpu::Buffer,
     capacity: u64,
+    bytes: Vec<u8>,
+}
+
+// Upload a single aligned span. Adjacent identical sprites can reuse both ends
+// of the existing buffer even when several vertices in the middle change.
+fn changed_vertices(old: &[u8], new: &[u8]) -> std::ops::Range<usize> {
+    let stride = std::mem::size_of::<Vertex>();
+    let first = old
+        .chunks_exact(stride)
+        .zip(new.chunks_exact(stride))
+        .take_while(|(a, b)| a == b)
+        .count()
+        * stride;
+    let end = if old.len() != new.len() {
+        new.len()
+    } else {
+        new.len()
+            - old[first..]
+                .rchunks_exact(stride)
+                .zip(new[first..].rchunks_exact(stride))
+                .take_while(|(a, b)| a == b)
+                .count()
+                * stride
+    };
+    first..end
 }
 
 struct WgpuSnapshotSource {
@@ -148,6 +174,7 @@ pub struct WgpuRenderer {
     frame_copy_bytes: u64,
     frame_copy_count: u64,
     total_draw_calls: u64,
+    plan_scratch: passes::FramePlan,
 
     surfaces: LayerSurfaces,
 
@@ -271,7 +298,7 @@ impl WgpuRenderer {
         if tuning.pipeline_prewarm {
             pipelines.prewarm(&ctx);
         }
-        let text_gpu = if ctx.text_storage && tuning.text_gpu {
+        let text_gpu = if tuning.text_gpu && text_gpu::TextGpuRenderer::supported(&ctx) {
             match text_gpu::TextGpuRenderer::new(&ctx) {
                 Ok(renderer) => Some(renderer),
                 Err(diag) => {
@@ -303,6 +330,7 @@ impl WgpuRenderer {
             frame_copy_bytes: 0,
             frame_copy_count: 0,
             total_draw_calls: 0,
+            plan_scratch: passes::FramePlan::default(),
             surfaces: LayerSurfaces::new(),
             text_uploads: plan::TextUploads::default(),
             backbuffer: None,
@@ -400,6 +428,7 @@ impl WgpuRenderer {
     pub fn reset(&mut self) {
         self.backbuffer = None;
         self.backbuffer_gpu = None;
+        self.plan_scratch = passes::FramePlan::default();
         *self.screen_surface.borrow_mut() = None;
         self.surfaces.reset();
         for id in self.text_uploads.clear() {
@@ -616,7 +645,7 @@ impl WgpuRenderer {
         let bytes_before = self.gpu_textures.total_upload_bytes;
         let asset_before = self.gpu_textures.asset_upload_bytes;
 
-        let (plan, report, mut phases) = plan::plan(
+        let (mut plan, report, mut phases) = plan::plan(
             &self.ctx,
             frame,
             &mut self.textures,
@@ -632,6 +661,7 @@ impl WgpuRenderer {
             &mut self.text_gpu,
             self.force_bilinear_scale,
             self.tuning,
+            std::mem::take(&mut self.plan_scratch),
         )?;
         let t_plan = started.elapsed();
 
@@ -649,7 +679,6 @@ impl WgpuRenderer {
         let draw_calls = encoded_draws + u64::from(scale.is_some());
         self.total_draw_calls += draw_calls;
 
-        self.capture_screen_surface(&mut encoder, frame.viewport.width, frame.viewport.height)?;
         let t_encode = started.elapsed() - t_plan;
 
         let surface_released = self.surfaces.stats().released;
@@ -663,69 +692,30 @@ impl WgpuRenderer {
             self.pipelines.retain_textures(&self.live_tex_scratch);
         }
 
-        let screen_width = frame.viewport.width;
-        let screen_height = frame.viewport.height;
-        let needs_cpu_screen = !streaming || frame_needs_cpu_backbuffer(frame);
-
-        if self.tuning.readback_debug {
-            let group_copies: Vec<String> = frame
-                .passes
-                .iter()
-                .flat_map(|p| p.ops.iter())
-                .filter_map(|op| match op {
-                    yu_gfx::Op::Copy(c) => Some(c),
-                    _ => None,
-                })
-                .filter(|c| matches!(c.source, yu_gfx::CopySource::Group(_)))
-                .map(|c| format!("copy{}snap={}", c.id.0, frame.screen_snapshots.contains_key(&c.id)))
-                .collect();
-            let total_copy = frame
-                .passes
-                .iter()
-                .flat_map(|p| p.ops.iter())
-                .filter(|op| matches!(op, yu_gfx::Op::Copy(_)))
-                .count();
-            log::warn!(
-                target: "yu-kernel",
-                "[rbwhy] frame={} need={} streaming={} copies={} groupsnap=[{}] snapshots={}",
-                frame.frame,
-                needs_cpu_screen,
-                streaming,
-                total_copy,
-                group_copies.join(","),
-                frame.screen_snapshots.len()
-            );
-        }
-
+        let screen = self.targets.screen().ok_or_else(|| {
+            Diag::fatal(device::code::TARGET, yu_log::Boundary::Platform).with_detail("no screen target at frame end")
+        })?;
+        let (screen_width, screen_height) = (screen.width, screen.height);
         let t_read0 = started.elapsed();
-        let (screen_surface, screen_readback_bytes) = if !needs_cpu_screen {
+        let (screen_surface, screen_readback_bytes) = if streaming {
+            // Group copies are composed from their offscreen targets. Capture clients
+            // request exact pixels from the GPU on demand via snapshot_source().
             self.ctx.queue.submit(Some(encoder.finish()));
-            let reused = match &self.backbuffer {
-                Some(prev) => Arc::clone(prev),
-                None => Arc::new(Surface::new(screen_width, screen_height, [0, 0, 0, 255])),
-            };
-            (reused, 0u64)
+            (
+                streaming_surface(self.backbuffer.as_ref(), screen_width, screen_height),
+                0u64,
+            )
         } else {
-            let screen = self.targets.screen().ok_or_else(|| {
-                Diag::fatal(device::code::TARGET, yu_log::Boundary::Platform)
-                    .with_detail("no screen target at frame end")
-            })?;
-            let t_inside = started.elapsed();
-            let mut out = if streaming {
-                self.readback
-                    .read(&self.ctx, &screen.texture, screen_width, screen_height, encoder)?
-            } else {
-                self.readback
-                    .read_now(&self.ctx, &screen.texture, screen_width, screen_height, encoder)?
-            };
-
+            let mut out = self
+                .readback
+                .read_now(&self.ctx, &screen.texture, screen_width, screen_height, encoder)?;
             if self.tuning.readback_debug {
                 log::warn!(
                     target: "yu-kernel",
-                    "[rbtime] frame={} pre={}us read={}us total={}us",
+                    "[rbtime] frame={} screen={}x{} read={}us",
                     frame.frame,
-                    (t_inside - t_read0).as_micros(),
-                    (started.elapsed() - t_inside).as_micros(),
+                    screen_width,
+                    screen_height,
                     (started.elapsed() - t_read0).as_micros()
                 );
             }
@@ -733,6 +723,14 @@ impl WgpuRenderer {
             let bytes = out.rgba.len() as u64;
             (Arc::new(out), bytes)
         };
+        // Copies from the last screen are materialized before the next screen pass.
+        // Keep its handle across resizes, without copying the whole texture on every draw.
+        {
+            let mut last = self.screen_surface.borrow_mut();
+            if last.as_ref().is_none_or(|previous| previous.id != screen.id) {
+                *last = Some(surfaces::TexRef::from_target(screen));
+            }
+        }
         let t_readback = started.elapsed() - t_read0;
         phases.plan_us = t_plan.as_micros() as u64;
         phases.encode_us = t_encode.as_micros() as u64;
@@ -814,6 +812,9 @@ impl WgpuRenderer {
             readback_bytes,
         };
 
+        // Retain CPU allocations, never GPU references or commands from the prior frame.
+        plan.clear();
+        self.plan_scratch = plan;
         Ok((WgpuRenderOutput { surface, report, stats }, screen_handle))
     }
 
@@ -830,10 +831,24 @@ impl WgpuRenderer {
                     mapped_at_creation: false,
                 })
             })?;
-            self.vertex_buffer = Some(VertexBufferSlot { buffer, capacity });
+            self.vertex_buffer = Some(VertexBufferSlot {
+                buffer,
+                capacity,
+                bytes: Vec::new(),
+            });
         }
-        let slot = self.vertex_buffer.as_ref().expect("vertex buffer created above");
-        self.ctx.queue.write_buffer(&slot.buffer, 0, bytes);
+        let slot = self.vertex_buffer.as_mut().expect("vertex buffer created above");
+        if slot.bytes == bytes {
+            return Ok(());
+        }
+        let changed = changed_vertices(&slot.bytes, bytes);
+        slot.bytes.resize(bytes.len(), 0);
+        if !changed.is_empty() {
+            slot.bytes[changed.clone()].copy_from_slice(&bytes[changed.clone()]);
+            self.ctx
+                .queue
+                .write_buffer(&slot.buffer, changed.start as u64, &bytes[changed]);
+        }
         Ok(())
     }
 
@@ -1137,84 +1152,6 @@ impl WgpuRenderer {
         Ok(draw_calls)
     }
 
-    fn capture_screen_surface(
-        &mut self,
-        encoder: &mut wgpu::CommandEncoder,
-        width: u32,
-        height: u32,
-    ) -> Result<(), Diag> {
-        if width == 0 || height == 0 {
-            return Err(
-                Diag::fatal(device::code::TARGET, yu_log::Boundary::Platform).with_detail("screen surface size is 0")
-            );
-        }
-        let needs_new = self
-            .screen_surface
-            .borrow()
-            .as_ref()
-            .is_none_or(|s| s.width != width || s.height != height);
-        if needs_new {
-            let texture = self.ctx.device.create_texture(&wgpu::TextureDescriptor {
-                texture_binding_view_dimension: None,
-                label: Some("yu screen surface (last presented)"),
-                size: wgpu::Extent3d {
-                    width,
-                    height,
-                    depth_or_array_layers: 1,
-                },
-                mip_level_count: 1,
-                sample_count: 1,
-                dimension: wgpu::TextureDimension::D2,
-                format: crate::wgpu::pipelines::TARGET_FORMAT,
-                usage: wgpu::TextureUsages::TEXTURE_BINDING
-                    | wgpu::TextureUsages::COPY_DST
-                    | wgpu::TextureUsages::COPY_SRC,
-                view_formats: &[],
-            });
-            let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
-            *self.screen_surface.borrow_mut() = Some(surfaces::TexRef {
-                id: 0,
-                width,
-                height,
-                texture,
-                view,
-            });
-        }
-        let screen_texture = {
-            let screen = self.targets.screen().ok_or_else(|| {
-                Diag::fatal(device::code::TARGET, yu_log::Boundary::Platform)
-                    .with_detail("no screen target at frame end")
-            })?;
-            screen.texture.clone()
-        };
-        let dst = self
-            .screen_surface
-            .borrow()
-            .as_ref()
-            .expect("screen surface just ensured")
-            .clone();
-        encoder.copy_texture_to_texture(
-            wgpu::TexelCopyTextureInfo {
-                texture: &screen_texture,
-                mip_level: 0,
-                origin: wgpu::Origin3d::ZERO,
-                aspect: wgpu::TextureAspect::All,
-            },
-            wgpu::TexelCopyTextureInfo {
-                texture: &dst.texture,
-                mip_level: 0,
-                origin: wgpu::Origin3d::ZERO,
-                aspect: wgpu::TextureAspect::All,
-            },
-            wgpu::Extent3d {
-                width,
-                height,
-                depth_or_array_layers: 1,
-            },
-        );
-        Ok(())
-    }
-
     fn encode_scale(
         &mut self,
         filter: ScaleFilter,
@@ -1287,21 +1224,11 @@ impl WgpuRenderer {
     }
 }
 
-fn frame_needs_cpu_backbuffer(frame: &yu_gfx::CompositorFrame) -> bool {
-    for pass in &frame.passes {
-        for op in &pass.ops {
-            let yu_gfx::Op::Copy(copy) = op else {
-                continue;
-            };
-            if !matches!(copy.source, yu_gfx::CopySource::Group(_)) {
-                continue;
-            }
-            if !frame.screen_snapshots.contains_key(&copy.id) {
-                return true;
-            }
-        }
+fn streaming_surface(previous: Option<&Arc<Surface>>, width: u32, height: u32) -> Arc<Surface> {
+    match previous {
+        Some(surface) if (surface.width, surface.height) == (width, height) => Arc::clone(surface),
+        _ => Arc::new(Surface::new(width, height, [0, 0, 0, 255])),
     }
-    false
 }
 
 fn force_opaque(surface: &mut Surface) {
@@ -1333,6 +1260,110 @@ fn force_opaque(surface: &mut Surface) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use yu_gfx::{
+        Clear, CopyKind, CopyOp, CopyRegion, CopySource, CopyTiming, LayerId, Op, OpStatus, Pass, PassTarget,
+    };
+
+    #[test]
+    fn vertex_updates_match_full_buffer_writes() {
+        let stride = std::mem::size_of::<Vertex>();
+        let mut old = vec![0; 6 * stride];
+        for (count, changed) in [(6, 2), (8, 7), (5, 4), (4, 0), (4, 0), (3, 2)] {
+            let mut next = old.clone();
+            next.resize(count * stride, 0);
+            next[changed * stride + 3] = 42;
+            let span = changed_vertices(&old, &next);
+            assert_eq!(span.start % 4, 0);
+            assert_eq!(span.end % 4, 0);
+            old.resize(next.len(), 0);
+            old[span.clone()].copy_from_slice(&next[span]);
+            assert_eq!(old, next);
+        }
+    }
+
+    #[test]
+    fn streaming_screen_fallback_reuses_only_matching_sizes() {
+        let initial = streaming_surface(None, 4, 2);
+        assert!(Arc::ptr_eq(&initial, &streaming_surface(Some(&initial), 4, 2)));
+        let resized = streaming_surface(Some(&initial), 2, 4);
+        assert_eq!(*resized, Surface::new(2, 4, [0, 0, 0, 255]));
+    }
+
+    fn copy_pass(id: u64, source: CopySource) -> Pass {
+        let dest = LayerId::new(format!(":/W0/COPY{id}"));
+        let mut pass = Pass::new(PassTarget::Texture(dest.clone()));
+        pass.ops.push(Op::Copy(CopyOp {
+            seq: id,
+            id: CopyId(id),
+            kind: CopyKind::Copy,
+            source,
+            source_texture: None,
+            dest_texture_before: None,
+            blank_if_source_missing: false,
+            texts: Vec::new(),
+            dest,
+            region: CopyRegion::Full,
+            timing: CopyTiming::CommandCurrent,
+            status: OpStatus::Executable,
+        }));
+        pass
+    }
+
+    #[test]
+    fn streaming_screen_snapshot_precedes_overwrite_and_group_stays_on_gpu() {
+        use yu_vfs::{Codec, MemSource};
+        let ctx = match GpuContext::new(&DeviceOptions::default()) {
+            Ok(ctx) => ctx,
+            Err(d) if d.code == device::code::ADAPTER_UNAVAILABLE => {
+                eprintln!("skipping GPU test: {}", d.detail);
+                return;
+            }
+            Err(d) => panic!("GPU initialization failed: {d:?}"),
+        };
+        let store = TextureStore::new(Box::new(MemSource::new(Codec::Cp932)), Codec::Cp932, Vec::new());
+        let mut renderer = WgpuRenderer::new_with_context(store, ctx).unwrap();
+        renderer.set_defer_snapshots(true);
+        let mut source = renderer.snapshot_source();
+        assert!(source.read_screen().is_none());
+
+        let mut first = CompositorFrame::new(1, Viewport::new(4, 3));
+        first.clear = Clear::explicit([255, 0, 0, 128]);
+        let initial = renderer.render_frame_streaming(&first).unwrap();
+        assert_eq!(initial.stats.readback_bytes, 0);
+        assert_eq!(renderer.screen_surface.borrow().as_ref().unwrap().id, initial.screen_id);
+        assert_eq!(source.read_screen().unwrap(), Surface::new(4, 3, [255, 0, 0, 255]));
+
+        let main = LayerId::new(b":/W0/");
+        let group = LayerId::new(b":/W0/G/");
+        let mut offscreen = Pass::new(PassTarget::Offscreen(group.clone()));
+        offscreen.clear = Some(Clear::explicit([0, 255, 0, 255]));
+        let mut second = CompositorFrame::new(2, first.viewport);
+        second.clear = Clear::explicit([0, 0, 255, 255]);
+        second.passes.push(copy_pass(1, CopySource::Screen(main.clone())));
+        second.passes.push(copy_pass(2, CopySource::Group(group)));
+        second.passes.push(offscreen);
+        let next = renderer.render_frame_streaming(&second).unwrap();
+        assert_eq!(next.screen_id, initial.screen_id);
+        assert_eq!(next.stats.readback_bytes, 0);
+        renderer.refresh_snapshot_registry();
+        assert_eq!(source.read(CopyId(1)).unwrap(), Surface::new(4, 3, [255, 0, 0, 128]));
+        assert_eq!(source.read(CopyId(2)).unwrap(), Surface::new(4, 3, [0, 255, 0, 255]));
+        assert_eq!(source.read_screen().unwrap(), Surface::new(4, 3, [0, 0, 255, 255]));
+
+        let mut third = CompositorFrame::new(3, Viewport::new(2, 5));
+        third.clear = Clear::explicit([255, 255, 0, 0]);
+        third.passes.push(copy_pass(3, CopySource::Screen(main)));
+        let cpu = renderer.render_frame(&third).unwrap();
+        assert_eq!(cpu.stats.readback_bytes, 2 * 5 * 4);
+        assert_eq!(*cpu.surface, Surface::new(2, 5, [255, 255, 0, 255]));
+        assert_eq!(
+            renderer.read_snapshot(CopyId(3)).unwrap(),
+            Surface::new(4, 3, [0, 0, 255, 255])
+        );
+        assert_eq!(source.read_screen().unwrap(), *cpu.surface);
+        renderer.reset();
+        assert!(source.read_screen().is_none());
+    }
 
     #[test]
     fn vertex_layout_is_tightly_packed() {

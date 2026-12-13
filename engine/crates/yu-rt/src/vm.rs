@@ -483,6 +483,51 @@ impl HostClock {
     }
 }
 
+#[derive(Clone)]
+enum PrefetchTarget {
+    Asset(Rc<[u8]>),
+    Label(u16, u32),
+}
+
+// Script bytes and the boot label table are immutable for the life of a VM.
+// Keep only static references. Traversal still checks which scripts are loaded.
+#[derive(Clone, Default)]
+struct PrefetchIndex {
+    scanned: usize,
+    refs: Vec<(usize, PrefetchTarget)>,
+}
+
+impl PrefetchIndex {
+    fn visit(
+        &self,
+        range: std::ops::Range<usize>,
+        budget: &mut usize,
+        mut visit: impl FnMut(&PrefetchTarget, &mut usize),
+    ) {
+        // Charge gaps, too: recursive GO/GOSUB scans share the caller's instruction budget.
+        let mut charged = range.start;
+        let first = if charged == 0 {
+            0
+        } else {
+            self.refs.partition_point(|(pc, _)| *pc < charged)
+        };
+        for (pc, target) in &self.refs[first..] {
+            if *pc >= range.end {
+                break;
+            }
+            let cost = pc + 1 - charged;
+            if cost > *budget {
+                *budget = 0;
+                return;
+            }
+            *budget -= cost;
+            charged = pc + 1;
+            visit(target, budget);
+        }
+        *budget = budget.saturating_sub(range.end - charged);
+    }
+}
+
 pub struct Vm {
     src: Box<dyn yu_vfs::DataSource>,
 
@@ -492,6 +537,7 @@ pub struct Vm {
     semantics: crate::semantics::SemanticProfile,
 
     pub(crate) label_cache: rustc_hash::FxHashMap<(u32, u32), LabelTarget>,
+    prefetch_indices: std::cell::RefCell<FxHashMap<u32, Rc<PrefetchIndex>>>,
     scheduler: Scheduler,
     store: VariableStore,
 
@@ -785,6 +831,7 @@ impl Vm {
             tables,
             semantics,
             label_cache: rustc_hash::FxHashMap::default(),
+            prefetch_indices: std::cell::RefCell::new(FxHashMap::default()),
             scheduler: Scheduler::new(),
             store: {
                 let mut store = VariableStore::new();
@@ -2107,7 +2154,8 @@ impl Vm {
         if self.compiled.get(script_id as usize).is_some_and(Option::is_some) {
             return;
         }
-        let compiled = self.compile_script(script_id);
+        let count = self.tables.script(script_id).expect("loaded script").group_count();
+        let compiled = CompiledScript::new(count);
         let index = script_id as usize;
         if self.compiled.len() <= index {
             self.compiled.resize_with(index + 1, || None);
@@ -2607,7 +2655,7 @@ impl Vm {
         budget: &mut usize,
         seen_scripts: &mut std::collections::BTreeSet<u32>,
         seen_labels: &mut std::collections::BTreeSet<(u16, u32)>,
-        seen_keys: &mut std::collections::BTreeSet<Vec<u8>>,
+        seen_keys: &mut std::collections::BTreeSet<Rc<[u8]>>,
         out: &mut Vec<Vec<u8>>,
     ) {
         if depth > 4 || *budget == 0 {
@@ -2619,12 +2667,46 @@ impl Vm {
         if !seen_scripts.insert(script_id) {
             return;
         }
-        let end = window.min(script.group_count());
-        for pc in 0..end {
-            if *budget == 0 {
-                break;
-            }
-            *budget -= 1;
+        let limit = window.min(script.group_count());
+        let mut start = 0;
+        while start < limit && *budget > 0 {
+            let end = limit.min(start + *budget);
+            let index = {
+                let mut indices = self.prefetch_indices.borrow_mut();
+                let entry = indices.entry(script_id).or_default();
+                if entry.scanned == start {
+                    self.extend_prefetch_index(script, Rc::make_mut(entry), end);
+                }
+                Rc::clone(entry)
+            };
+            let end = end.min(index.scanned);
+            index.visit(start..end, budget, |target, remaining| match target {
+                PrefetchTarget::Asset(key) => {
+                    if seen_keys.insert(Rc::clone(key)) {
+                        out.push(key.to_vec());
+                    }
+                }
+                PrefetchTarget::Label(sid, pc) => {
+                    if seen_labels.insert((*sid, *pc)) {
+                        self.scan_prefetch(
+                            u32::from(*sid),
+                            window,
+                            depth + 1,
+                            remaining,
+                            seen_scripts,
+                            seen_labels,
+                            seen_keys,
+                            out,
+                        );
+                    }
+                }
+            });
+            start = end;
+        }
+    }
+
+    fn extend_prefetch_index(&self, script: &crate::tables::ScriptFile, index: &mut PrefetchIndex, end: usize) {
+        for pc in index.scanned..end {
             let Some(group) = script.group(pc) else {
                 break;
             };
@@ -2649,34 +2731,24 @@ impl Vm {
                         let Some(Value::Str(key)) = value else {
                             continue;
                         };
-                        if key.is_empty() {
-                            continue;
-                        }
-                        if seen_keys.insert(key.clone()) {
-                            out.push(key);
+                        if !key.is_empty() {
+                            index.refs.push((pc, PrefetchTarget::Asset(key.into())));
                         }
                     }
                 }
                 "GOSUB" | "GO" => {
                     if let Some(label) = self.static_label(script, pc) {
-                        let target = (label.script_id, label.pc);
-                        if seen_labels.insert(target) {
-                            self.scan_prefetch(
-                                u32::from(label.script_id),
-                                window,
-                                depth + 1,
-                                budget,
-                                seen_scripts,
-                                seen_labels,
-                                seen_keys,
-                                out,
-                            );
-                        }
+                        index.refs.push((pc, PrefetchTarget::Label(label.script_id, label.pc)));
+                        // The callee may exhaust the remaining budget. Resume cold
+                        // indexing only after that recursive visit returns.
+                        index.scanned = pc + 1;
+                        return;
                     }
                 }
                 _ => {}
             }
         }
+        index.scanned = end;
     }
 
     fn static_label(&self, script: &crate::tables::ScriptFile, pc: usize) -> Option<crate::tables::Label> {
@@ -3031,9 +3103,9 @@ impl Vm {
 
         let rate = self.prof_sample;
         let sample = self.prof_commands && self.prof_calls % rate == 0;
-        self.prof_calls = self.prof_calls.wrapping_add(1);
         let opcode = usize::from(entry.opcode);
         if self.prof_commands {
+            self.prof_calls = self.prof_calls.wrapping_add(1);
             if let Some(slot) = self.prof_hits.get_mut(opcode) {
                 *slot = slot.saturating_add(1);
             }
@@ -3082,7 +3154,7 @@ impl Vm {
     #[inline]
     fn op_at_fast(&self, script_id: u32, pc: u32) -> Option<Op> {
         let table = self.compiled.get(script_id as usize)?.as_ref()?;
-        table.ops.get(pc as usize).copied()
+        table.ops.get(pc as usize).copied().flatten()
     }
 
     fn op_at(&mut self, script_id: u32, pc: u32) -> Result<Op, Diag> {
@@ -3092,7 +3164,8 @@ impl Vm {
         }
         let table = self.compiled[index].as_ref().expect("script compiled above");
         match table.ops.get(pc as usize) {
-            Some(op) => Ok(*op),
+            Some(Some(op)) => Ok(*op),
+            Some(None) => Ok(self.compile_block(script_id, pc)),
             None => Err(diag::fatal(
                 code::rt::SCRIPT_ERROR,
                 Boundary::Script,
@@ -3284,6 +3357,40 @@ fn int_immediate(ins: &crate::expr::RawInstr) -> Option<i64> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn prefetch_index_preserves_window_and_shared_traversal_budget() {
+        let index = PrefetchIndex {
+            scanned: 10,
+            refs: vec![
+                (1, PrefetchTarget::Label(2, 4)),
+                (4, PrefetchTarget::Asset(Rc::from(&b"a"[..]))),
+                (4, PrefetchTarget::Asset(Rc::from(&b"b"[..]))),
+                (7, PrefetchTarget::Asset(Rc::from(&b"c"[..]))),
+            ],
+        };
+        let visit = |end, mut budget| {
+            let mut out = Vec::new();
+            index.visit(0..end, &mut budget, |target, left| match target {
+                PrefetchTarget::Label(..) => *left = left.saturating_sub(2),
+                PrefetchTarget::Asset(key) => out.extend_from_slice(key),
+            });
+            (out, budget)
+        };
+        assert_eq!(visit(4, 10), (vec![], 4));
+        assert_eq!(visit(10, 6), (vec![], 0));
+        assert_eq!(visit(10, 7), (b"ab".to_vec(), 0));
+        assert_eq!(visit(10, 20), (b"abc".to_vec(), 8));
+        let mut remaining = 7;
+        let mut tail = Vec::new();
+        index.visit(2..10, &mut remaining, |target, _| {
+            if let PrefetchTarget::Asset(key) = target {
+                tail.extend_from_slice(key);
+            }
+        });
+        assert_eq!(tail, b"abc");
+        assert_eq!(remaining, 0);
+    }
 
     #[test]
     fn exec_state_starts_with_one_frame() {

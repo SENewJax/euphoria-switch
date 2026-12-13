@@ -327,38 +327,35 @@ pub fn str_char_count_with(codec: yu_format::Codec, bytes: &[u8]) -> usize {
     n
 }
 
+// Positions are one-based character offsets in the script codec. Stop at the
+// end of the requested span instead of indexing the whole string for each op.
+fn char_range(bytes: &[u8], pos: usize, len: usize, codec: yu_format::Codec) -> std::ops::Range<usize> {
+    if len == 0 {
+        return 0..0;
+    }
+    let mut i = 0;
+    let mut advance = |count: usize| {
+        for _ in 0..count {
+            if i >= bytes.len() {
+                break;
+            }
+            i += codec.char_len_at(bytes, i);
+        }
+        i.min(bytes.len())
+    };
+    advance(pos.saturating_sub(1))..advance(len)
+}
+
 pub(super) fn copy_chars(bytes: &[u8], pos: usize, len: usize, codec: yu_format::Codec) -> Vec<u8> {
-    let n = str_char_count_with(codec, bytes);
-    let start = pos.saturating_sub(1).min(n);
-    slice_chars_with(codec, bytes, start, start + len)
+    bytes[char_range(bytes, pos, len, codec)].to_vec()
 }
 
 pub(super) fn cut_chars(bytes: &[u8], pos: usize, len: usize, codec: yu_format::Codec) -> Vec<u8> {
-    let n = str_char_count_with(codec, bytes);
-    let start = pos.saturating_sub(1).min(n);
-    let end = (start + len).min(n);
-    let mut out = slice_chars_with(codec, bytes, 0, start);
-    out.extend_from_slice(&slice_chars_with(codec, bytes, end, n));
+    let removed = char_range(bytes, pos, len, codec);
+    let mut out = Vec::with_capacity(bytes.len() - removed.len());
+    out.extend_from_slice(&bytes[..removed.start]);
+    out.extend_from_slice(&bytes[removed.end..]);
     out
-}
-
-pub(super) fn slice_chars_with(codec: yu_format::Codec, bytes: &[u8], start: usize, end: usize) -> Vec<u8> {
-    if start >= end {
-        return Vec::new();
-    }
-    let mut spans = Vec::with_capacity(bytes.len());
-    let mut i = 0;
-    while i < bytes.len() {
-        let step = codec.char_len_at(bytes, i);
-        spans.push((i, i + step));
-        i += step;
-    }
-    let start = start.min(spans.len());
-    let end = end.min(spans.len());
-    if start >= end {
-        return Vec::new();
-    }
-    bytes[spans[start].0..spans[end - 1].1].to_vec()
 }
 
 pub(super) fn ascii_case(bytes: &[u8], upper: bool, codec: yu_format::Codec) -> Vec<u8> {
@@ -740,6 +737,42 @@ pub(super) fn math3d_project(
     x += f(18) * (100.0 - f(16)) * z_layer / 100.0;
     y += f(19) * (100.0 - f(17)) * z_layer / 100.0;
     (x, y, f(16) * z_layer, f(17) * z_layer)
+}
+
+#[cfg(test)]
+mod varact_tests {
+    use super::{copy_chars, cut_chars};
+    use yu_format::Codec;
+
+    #[test]
+    fn copy_and_cut_follow_one_based_codec_boundaries() {
+        for codec in Codec::ALL {
+            let sample: &[u8] = match codec {
+                Codec::Utf8 => "A日b文😀".as_bytes(),
+                Codec::Gbk => b"A\xc4\xe3b\xba\xc3\xbc",
+                _ => b"A\x82\xa0b\x82\xa2\x82",
+            };
+            for n in 0..=sample.len() {
+                let bytes = &sample[..n];
+                let mut offsets = vec![0];
+                while offsets.last().copied().unwrap() < n {
+                    let offset = *offsets.last().unwrap();
+                    offsets.push((offset + codec.char_len_at(bytes, offset)).min(n));
+                }
+                for pos in 0usize..=n + 2 {
+                    for len in (0..=n + 2).chain([usize::MAX]) {
+                        let start = pos.saturating_sub(1).min(offsets.len() - 1);
+                        let end = start.saturating_add(len).min(offsets.len() - 1);
+                        let range = offsets[start]..offsets[end];
+                        assert_eq!(copy_chars(bytes, pos, len, codec), &bytes[range.clone()]);
+                        let mut expected = bytes.to_vec();
+                        expected.drain(range);
+                        assert_eq!(cut_chars(bytes, pos, len, codec), expected);
+                    }
+                }
+            }
+        }
+    }
 }
 
 #[cfg(test)]

@@ -9,12 +9,16 @@ mod audio;
 mod audio_ring;
 #[cfg(any(target_os = "horizon", test))]
 mod cursor;
+#[cfg(any(target_os = "horizon", test))]
+mod frame;
 #[cfg(target_os = "horizon")]
 mod gpu;
 #[cfg(any(target_os = "horizon", test))]
 mod input;
 #[cfg(target_os = "horizon")]
 mod sdl;
+#[cfg(any(target_os = "horizon", test))]
+mod timing;
 #[cfg(any(target_os = "horizon", test))]
 mod viewport;
 
@@ -236,24 +240,51 @@ pub fn run() -> Result<(), String> {
 
     let audio = audio::Audio::new()?;
     engine.attach_audio(Box::new(audio.clone()));
-    let frame_interval = std::time::Duration::from_secs_f64(1.0 / 60.0);
-    let mut next_frame = std::time::Instant::now();
+    let mut timings = timing::open();
+    let mut pacer = frame::FramePacer::default();
+    let mut previous = std::time::Instant::now();
     while !display.quit_requested() && !engine.lifecycle().is_terminal() {
-        display.poll_events(&mut engine);
-        let _frame = engine.tick_realtime().map_err(|error| error.to_string())?;
+        let start = std::time::Instant::now();
+        let profile = timings.is_some();
+        let refresh = display.poll_events(&mut engine) || previous.elapsed() > std::time::Duration::from_millis(100);
+        previous = start;
+        let input = if profile {
+            start.elapsed()
+        } else {
+            std::time::Duration::ZERO
+        };
+        let frame = engine.tick_realtime().map_err(|error| error.to_string())?;
+        let after_engine = if profile {
+            start.elapsed()
+        } else {
+            std::time::Duration::ZERO
+        };
         let cursor = display.cursor_position();
         let hand = cursor::pointer_is_hand(engine.last_frame(), cursor);
-        presenter.present(&engine, cursor, hand)?;
-        if presenter.requires_frame_pacing() {
-            next_frame += frame_interval;
-            let now = std::time::Instant::now();
-            if next_frame > now {
-                std::thread::sleep(next_frame - now);
-            } else {
-                next_frame = now;
-            }
-        } else {
+        let gpu = presenter.present(&engine, cursor, hand, refresh, profile)?;
+        let end = std::time::Instant::now();
+        let delay = pacer.delay(start, end, presenter.fifo(), gpu.submitted);
+        if delay.is_zero() {
             std::thread::yield_now();
+        } else {
+            std::thread::sleep(delay);
+        }
+        if let Some(log) = &mut timings {
+            let work = end.saturating_duration_since(start);
+            let sample = timing::Sample {
+                input,
+                engine: after_engine.saturating_sub(input),
+                report: &frame.report,
+                build_ms: engine.frame_build_ms(),
+                present_path: work.saturating_sub(after_engine),
+                gpu: &gpu,
+                work,
+                total: start.elapsed(),
+            };
+            if let Err(err) = log.record(sample) {
+                log::warn!("frame timing disabled: {err}");
+                timings = None;
+            }
         }
     }
     Ok(())

@@ -964,7 +964,11 @@ struct StepStats {
     warm: bool,
     transition: bool,
     times: Vec<f64>,
-    wall: Vec<f64>,
+    rendered: u32,
+    max_sweep: f64,
+    sum_sweep: f64,
+    max_capture: f64,
+    sum_capture: f64,
     commands: u64,
     max_commands: u32,
     max_ops: u32,
@@ -996,7 +1000,11 @@ impl StepStats {
             warm,
             transition,
             times: Vec::new(),
-            wall: Vec::new(),
+            rendered: 0,
+            max_sweep: 0.0,
+            sum_sweep: 0.0,
+            max_capture: 0.0,
+            sum_capture: 0.0,
             commands: 0,
             max_commands: 0,
             max_ops: 0,
@@ -1023,8 +1031,12 @@ impl StepStats {
     }
 
     fn push(&mut self, report: &FrameReport, wall_ms: f64, build_ms: f64, preload_ms: f64) {
-        self.times.push(report.ms);
-        self.wall.push(wall_ms);
+        self.times.push(wall_ms);
+        self.rendered += u32::from(report.rendered);
+        self.max_sweep = self.max_sweep.max(report.sweep_ms);
+        self.sum_sweep += report.sweep_ms;
+        self.max_capture = self.max_capture.max(report.capture_ms);
+        self.sum_capture += report.capture_ms;
         self.commands = self.commands.saturating_add(u64::from(report.commands));
         self.max_commands = self.max_commands.max(report.commands);
         self.max_ops = self.max_ops.max(report.ops);
@@ -1032,9 +1044,8 @@ impl StepStats {
         self.max_active = self.max_active.max(report.active_layers);
         self.max_visible = self.max_visible.max(report.visible);
         self.max_tick = self.max_tick.max(report.tick_ms);
-        let vm_ms = (report.tick_ms - build_ms - preload_ms).max(0.0);
-        self.max_vm = self.max_vm.max(vm_ms);
-        self.sum_vm += vm_ms;
+        self.max_vm = self.max_vm.max(report.vm_ms);
+        self.sum_vm += report.vm_ms;
         self.max_build = self.max_build.max(build_ms);
         self.max_render = self.max_render.max(report.render_ms);
         self.max_preload = self.max_preload.max(preload_ms);
@@ -1060,8 +1071,6 @@ impl StepStats {
         sorted.sort_by(|a, b| a.partial_cmp(b).unwrap());
         let n = sorted.len().max(1) as f64;
         let mean = self.times.iter().sum::<f64>() / n;
-        let mut wall = self.wall.clone();
-        wall.sort_by(|a, b| a.partial_cmp(b).unwrap());
 
         let drift = if self.times.len() >= 180 {
             let third = self.times.len() / 3;
@@ -1084,13 +1093,16 @@ impl StepStats {
             warm: self.warm,
             transition: self.transition,
             frames: self.times.len() as u32,
+            rendered: self.rendered,
             p50_ms: Self::pct(&sorted, 0.5),
             p90_ms: Self::pct(&sorted, 0.9),
             p99_ms: Self::pct(&sorted, 0.99),
             max_ms: sorted.last().copied().unwrap_or(0.0),
             mean_ms: mean,
-            wall_p99_ms: Self::pct(&wall, 0.99),
-            wall_max_ms: wall.last().copied().unwrap_or(0.0),
+            mean_sweep_ms: self.sum_sweep / n,
+            max_sweep_ms: self.max_sweep,
+            mean_capture_ms: self.sum_capture / n,
+            max_capture_ms: self.max_capture,
             commands: self.commands,
             max_commands: self.max_commands,
             max_ops: self.max_ops,
@@ -1134,8 +1146,11 @@ struct StepResult {
     p99_ms: f64,
     max_ms: f64,
     mean_ms: f64,
-    wall_p99_ms: f64,
-    wall_max_ms: f64,
+    rendered: u32,
+    mean_sweep_ms: f64,
+    max_sweep_ms: f64,
+    mean_capture_ms: f64,
+    max_capture_ms: f64,
     commands: u64,
     max_commands: u32,
     max_ops: u32,
@@ -1295,7 +1310,7 @@ impl ScenarioResult {
         } else {
             &mut self.slow_frames
         };
-        if list.len() >= TOP && report.ms <= list.last().map_or(0.0, |f| f.report.ms) {
+        if list.len() >= TOP && wall_ms <= list.last().map_or(0.0, |f| f.wall_ms) {
             return;
         }
         let position = engine
@@ -1312,7 +1327,7 @@ impl ScenarioResult {
             position,
             op_summary,
         });
-        list.sort_by(|a, b| b.report.ms.partial_cmp(&a.report.ms).unwrap());
+        list.sort_by(|a, b| b.wall_ms.total_cmp(&a.wall_ms));
         list.truncate(TOP);
     }
 }
@@ -1349,7 +1364,7 @@ fn tick_sample(engine: &mut Engine, stats: &mut StepStats, result: &mut Scenario
     if engine.movie_active() {
         stats.movie_frames += 1;
     }
-    result.times.push((stats.warm, out.report.ms));
+    result.times.push((stats.warm, wall_ms));
     result.observe_slow(
         &out.report,
         stats.name,
@@ -1685,8 +1700,8 @@ fn evaluate_step(result: &mut ScenarioResult, step: &StepResult, strict_transiti
             step.name,
             "tick-heavy",
             format!(
-                "frame tick {:.1}ms (commands={}, vm≈{:.1}ms, build={:.1}ms, preload={:.1}ms)",
-                step.max_tick_ms, step.max_commands, step.max_vm_ms, step.max_build_ms, step.max_preload_ms
+                "peak tick {:.1}ms (step peaks: commands={}, vm={:.1}ms, build={:.1}ms)",
+                step.max_tick_ms, step.max_commands, step.max_vm_ms, step.max_build_ms
             ),
         );
     }
@@ -2182,8 +2197,13 @@ fn step_json(step: &StepResult) -> Json {
         ("p99_ms", json_num(step.p99_ms)),
         ("max_ms", json_num(step.max_ms)),
         ("mean_ms", json_num(step.mean_ms)),
-        ("wall_p99_ms", json_num(step.wall_p99_ms)),
-        ("wall_max_ms", json_num(step.wall_max_ms)),
+        ("wall_p99_ms", json_num(step.p99_ms)),
+        ("wall_max_ms", json_num(step.max_ms)),
+        ("rendered_frames", json_num(f64::from(step.rendered))),
+        ("mean_sweep_ms", json_num(step.mean_sweep_ms)),
+        ("max_sweep_ms", json_num(step.max_sweep_ms)),
+        ("mean_capture_ms", json_num(step.mean_capture_ms)),
+        ("max_capture_ms", json_num(step.max_capture_ms)),
         ("commands", json_num(step.commands as f64)),
         ("max_commands", json_num(f64::from(step.max_commands))),
         ("max_ops", json_num(f64::from(step.max_ops))),
@@ -2258,17 +2278,18 @@ fn scenario_json(result: &ScenarioResult) -> Json {
                 ("frame", json_num(frame.report.frame as f64)),
                 ("step", json_str(frame.step)),
                 ("warm", Json::Bool(frame.warm)),
-                ("ms", json_num(frame.report.ms)),
+                ("ms", json_num(frame.wall_ms)),
+                ("engine_ms", json_num(frame.report.ms)),
+                ("rendered", Json::Bool(frame.report.rendered)),
+                ("sweep_ms", json_num(frame.report.sweep_ms)),
+                ("capture_ms", json_num(frame.report.capture_ms)),
                 ("tick_ms", json_num(frame.report.tick_ms)),
                 ("render_ms", json_num(frame.report.render_ms)),
                 ("wall_ms", json_num(frame.wall_ms)),
                 ("commands", json_num(f64::from(frame.report.commands))),
                 ("ops", json_num(f64::from(frame.report.ops))),
                 ("layers", json_num(f64::from(frame.report.layers))),
-                (
-                    "vm_ms",
-                    json_num((frame.report.tick_ms - frame.build_ms - frame.preload_ms).max(0.0)),
-                ),
+                ("vm_ms", json_num(frame.report.vm_ms)),
                 ("build_ms", json_num(frame.build_ms)),
                 ("preload_ms", json_num(frame.preload_ms)),
                 ("position", frame.position.clone().map(json_str).unwrap_or(Json::Null)),
@@ -2379,6 +2400,7 @@ fn build_report(results: &[ScenarioResult], opts: &Options) -> Json {
     json_obj(vec![
         ("root", json_str(opts.root.display().to_string())),
         ("tool", json_str("euphoria-perf")),
+        ("timing_basis", json_str("tick_wall")),
         ("timestamp_unix", json_num(timestamp as f64)),
         (
             "summary",
@@ -2463,17 +2485,20 @@ fn print_hotspots(results: &[ScenarioResult]) {
         .iter()
         .flat_map(|result| result.slow_frames.iter().map(move |frame| (result, frame)))
         .collect();
-    frames.sort_by(|a, b| b.1.report.ms.partial_cmp(&a.1.report.ms).unwrap());
+    frames.sort_by(|a, b| b.1.wall_ms.total_cmp(&a.1.wall_ms));
     println!("\n== hot spots: slowest frames (non-warm) ==");
     for (result, frame) in frames.iter().take(12) {
         println!(
-            "{}/{} frame {}: {:.1}ms(tick {:.1}/render {:.1}, cmd {}, ops {}, layers {}) {}",
+            "{}/{} frame {}: {:.1}ms (tick {:.1}, vm {:.1}, sweep {:.1}, render {:.1}, capture {:.1}, cmd {}, ops {}, layers {}) {}",
             result.name,
             frame.step,
             frame.report.frame,
-            frame.report.ms,
+            frame.wall_ms,
             frame.report.tick_ms,
+            frame.report.vm_ms,
+            frame.report.sweep_ms,
             frame.report.render_ms,
+            frame.report.capture_ms,
             frame.report.commands,
             frame.report.ops,
             frame.report.layers,
@@ -2500,7 +2525,7 @@ fn print_summary(results: &[ScenarioResult]) {
             overall.p95,
             overall.p99,
             overall.max,
-            slow.map_or(0.0, |f| f.report.ms),
+            slow.map_or(0.0, |f| f.wall_ms),
             slow.and_then(|f| f.position.clone()).unwrap_or_default()
         );
     }
@@ -2546,6 +2571,10 @@ fn baseline_step<'a>(baseline: &'a Json, scenario: &str, step: &str) -> Option<&
 }
 
 fn compare_baseline(results: &mut [ScenarioResult], baseline: &Json) -> usize {
+    let legacy = baseline.get("timing_basis").and_then(Json::as_str) != Some("tick_wall");
+    if legacy {
+        eprintln!("legacy baseline: comparing wall_p99_ms and wall_max_ms only");
+    }
     let mut regressions = 0usize;
     for result in results.iter_mut() {
         for index in 0..result.steps.len() {
@@ -2557,29 +2586,21 @@ fn compare_baseline(results: &mut [ScenarioResult], baseline: &Json) -> usize {
                 continue;
             };
             let regression_level = if warm { Level::Info } else { Level::Warn };
-            let mut checks: Vec<(&'static str, f64, Level)> = Vec::new();
-            if let Some(old) = base.get("p50_ms").and_then(Json::as_f64) {
-                if old > 0.01 {
-                    checks.push(("p50_ms", p50 / old, regression_level));
-                }
-            }
-            if let Some(old) = base.get("p99_ms").and_then(Json::as_f64) {
-                if old > 0.01 {
-                    checks.push(("p99_ms", p99 / old, regression_level));
-                }
-            }
-            if let Some(old) = base.get("max_ms").and_then(Json::as_f64) {
-                if old > 0.01 {
-                    checks.push(("max_ms", max / old, Level::Info));
-                }
-            }
-            for (field, ratio, level) in checks {
-                let old = base.get(field).and_then(Json::as_f64).unwrap_or(0.0);
-                let current = match field {
-                    "p50_ms" => p50,
-                    "p99_ms" => p99,
-                    _ => max,
+            for (field, current, level) in [
+                ("p50_ms", p50, regression_level),
+                ("p99_ms", p99, regression_level),
+                ("max_ms", max, Level::Info),
+            ] {
+                let key = match (legacy, field) {
+                    (true, "p50_ms") => continue,
+                    (true, "p99_ms") => "wall_p99_ms",
+                    (true, _) => "wall_max_ms",
+                    _ => field,
                 };
+                let Some(old) = base.get(key).and_then(Json::as_f64).filter(|old| *old > 0.01) else {
+                    continue;
+                };
+                let ratio = current / old;
                 if ratio > 1.25 && current - old > 1.0 {
                     regressions += 1;
                     result.find(
@@ -2608,6 +2629,43 @@ fn compare_baseline(results: &mut [ScenarioResult], baseline: &Json) -> usize {
         }
     }
     regressions
+}
+
+#[test]
+fn frame_stats_use_tick_wall_time_and_measured_vm_interval() {
+    let mut stats = StepStats::new("test", false, false, 0);
+    let report = FrameReport {
+        ms: 14.0,
+        tick_ms: 6.0,
+        vm_ms: 3.0,
+        capture_ms: 1.5,
+        sweep_ms: 5.0,
+        rendered: true,
+        ..Default::default()
+    };
+    stats.push(&report, 15.0, 1.0, 5.0);
+    let step = stats.finish(
+        Default::default(),
+        Default::default(),
+        Default::default(),
+        Default::default(),
+    );
+    assert_eq!(step.max_ms, 15.0);
+    assert_eq!(step.p99_ms, 15.0);
+    assert_eq!(step.mean_vm_ms, 3.0);
+    assert_eq!(step.mean_capture_ms, 1.5);
+    assert_eq!(step.max_sweep_ms, 5.0);
+    assert_eq!(step.rendered, 1);
+
+    let mut scenario = ScenarioResult::new("scene");
+    scenario.steps.push(step);
+    let old = yu_format::json::parse(
+        r#"{"scenarios":[{"name":"scene","steps":[{"name":"test",
+           "p50_ms":1,"p99_ms":1,"max_ms":1,"wall_p99_ms":15,"wall_max_ms":15}]}]}"#,
+    )
+    .unwrap();
+    assert_eq!(compare_baseline(std::slice::from_mut(&mut scenario), &old), 0);
+    assert!(scenario.findings.is_empty());
 }
 
 fn main() {

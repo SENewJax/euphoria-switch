@@ -1,4 +1,5 @@
 use std::ptr::NonNull;
+use std::time::Instant;
 
 use raw_window_handle::{
     AndroidDisplayHandle, AndroidNdkWindowHandle, DisplayHandle, HandleError, HasDisplayHandle, HasWindowHandle,
@@ -7,6 +8,7 @@ use raw_window_handle::{
 use yu_engine::engine::Engine;
 use yu_render::wgpu::{DeviceOptions, GpuContext};
 
+use crate::frame::{PresentGate, PresentStats, Presentation};
 use crate::viewport::{fit_viewport, pointer_origin};
 
 const SHADER: &str = include_str!("../../yu-render/src/wgpu/shaders/present.wgsl");
@@ -72,6 +74,7 @@ pub struct GpuPresenter {
     screen_view: Option<wgpu::TextureView>,
     screen_bind: Option<wgpu::BindGroup>,
     bound_screen: Option<u64>,
+    gate: PresentGate,
     _arrow: wgpu::Texture,
     _arrow_view: wgpu::TextureView,
     arrow_bind: wgpu::BindGroup,
@@ -222,6 +225,7 @@ impl GpuPresenter {
             screen_view: None,
             screen_bind: None,
             bound_screen: None,
+            gate: PresentGate::default(),
             _arrow: arrow,
             _arrow_view: arrow_view,
             arrow_bind,
@@ -231,11 +235,18 @@ impl GpuPresenter {
         })
     }
 
-    pub fn requires_frame_pacing(&self) -> bool {
-        self.config.present_mode != wgpu::PresentMode::Fifo
+    pub fn fifo(&self) -> bool {
+        self.config.present_mode == wgpu::PresentMode::Fifo
     }
 
-    pub fn present(&mut self, engine: &Engine, cursor: (i64, i64), hand: bool) -> Result<(), String> {
+    pub fn present(
+        &mut self,
+        engine: &Engine,
+        cursor: (i64, i64),
+        hand: bool,
+        refresh: bool,
+        profile: bool,
+    ) -> Result<PresentStats, String> {
         let renderer = engine
             .wgpu_renderer()
             .ok_or_else(|| "wgpu renderer is unavailable".to_string())?;
@@ -243,6 +254,17 @@ impl GpuPresenter {
             .screen_target()
             .ok_or_else(|| "screen texture is unavailable".to_string())?;
         let size = NxWindow::size();
+        let key = Presentation {
+            screen_id,
+            size,
+            cursor,
+            hand,
+        };
+        let mut stats = PresentStats::default();
+        let now = Instant::now();
+        if !self.gate.begin(key, refresh || engine.last_report().rendered, now) {
+            return Ok(stats);
+        }
         if size != (self.config.width, self.config.height) {
             self.config.width = size.0;
             self.config.height = size.1;
@@ -268,19 +290,29 @@ impl GpuPresenter {
             self.bound_screen = Some(screen_id);
         }
         use wgpu::CurrentSurfaceTexture;
+        let acquire = profile.then(Instant::now);
         let frame = match self.surface.get_current_texture() {
             CurrentSurfaceTexture::Success(frame) | CurrentSurfaceTexture::Suboptimal(frame) => frame,
             CurrentSurfaceTexture::Outdated | CurrentSurfaceTexture::Lost => {
                 self.surface.configure(&self.device, &self.config);
                 match self.surface.get_current_texture() {
                     CurrentSurfaceTexture::Success(frame) | CurrentSurfaceTexture::Suboptimal(frame) => frame,
-                    CurrentSurfaceTexture::Timeout => return Ok(()),
+                    CurrentSurfaceTexture::Timeout => {
+                        stats.timeout = true;
+                        stats.acquire = acquire.map(|t| t.elapsed()).unwrap_or_default();
+                        return Ok(stats);
+                    }
                     other => return Err(format!("reacquire Switch frame failed: {other:?}")),
                 }
             }
-            CurrentSurfaceTexture::Timeout => return Ok(()),
+            CurrentSurfaceTexture::Timeout => {
+                stats.timeout = true;
+                stats.acquire = acquire.map(|t| t.elapsed()).unwrap_or_default();
+                return Ok(stats);
+            }
             other => return Err(format!("acquire Switch frame failed: {other:?}")),
         };
+        stats.acquire = acquire.map(|t| t.elapsed()).unwrap_or_default();
         let target = frame.texture.create_view(&Default::default());
         let mut encoder = self.device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
             label: Some("Switch present encoder"),
@@ -343,9 +375,16 @@ impl GpuPresenter {
             pass.set_viewport(x, y, pointer_width, pointer_height, 0.0, 1.0);
             pass.draw(0..3, 0..1);
         }
-        self.queue.submit([encoder.finish()]);
+        let commands = encoder.finish();
+        let submit = profile.then(Instant::now);
+        self.queue.submit([commands]);
+        stats.submit = submit.map(|t| t.elapsed()).unwrap_or_default();
+        let present = profile.then(Instant::now);
         self.queue.present(frame);
-        Ok(())
+        stats.present = present.map(|t| t.elapsed()).unwrap_or_default();
+        stats.submitted = true;
+        self.gate.presented(key, now);
+        Ok(stats)
     }
 }
 

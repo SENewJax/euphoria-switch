@@ -9,7 +9,8 @@ use yu_gfx::{
     json, probe_order_from_codes, probe_order_from_codes_v500, CompositorFrame, GfxConfig, GfxHost, GfxState, Op,
     PassTarget, SizeU32, TextureRef, TextureSampler, Viewport,
 };
-use yu_render::core::{png, RenderPhases, RenderReport, Surface, TextureStore};
+use yu_render::core::texture::TextureSamples;
+use yu_render::core::{png, RenderPhases, RenderReport, Surface, Texture, TextureStore};
 use yu_render::soft::{frame_has_drawable_output, SoftRenderer};
 use yu_render::wgpu::{DeviceOptions, GpuBackend, WgpuRenderer};
 use yu_rt::input::{InputFrame, InputTimeline};
@@ -318,7 +319,7 @@ impl EngineOptions {
     }
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct FrameReport {
     pub frame: u64,
     pub ops: u32,
@@ -329,9 +330,17 @@ pub struct FrameReport {
 
     pub active_layers: u32,
     pub visible: u32,
+    /// Time inside Vm::tick_at, including callbacks made by the VM.
+    pub vm_ms: f64,
     pub tick_ms: f64,
+    /// Asset scan and synchronous misses between the tick and renderer.
+    pub sweep_ms: f64,
     pub render_ms: f64,
+    pub capture_ms: f64,
+    /// Elapsed engine time including the sweep, capture and frame bookkeeping.
+    /// Platform presentation and frame pacing happen outside the engine.
     pub ms: f64,
+    pub rendered: bool,
     pub drawable: bool,
 
     pub clock_ms: u32,
@@ -358,32 +367,13 @@ impl FrameReport {
     fn empty(frame: u64) -> Self {
         Self {
             frame,
-            ops: 0,
-            skipped: 0,
-            executed: 0,
-            passes: 0,
-            layers: 0,
-            active_layers: 0,
-            visible: 0,
-            tick_ms: 0.0,
-            render_ms: 0.0,
-            ms: 0.0,
-            drawable: false,
-            clock_ms: 0,
-            lag_ms: 0,
-            commands: 0,
-            sound_decode_ms: 0.0,
-            sound_stream_ms: 0.0,
-            sound_decodes: 0,
-            sound_stream_frames: 0,
-            sound_underruns: 0,
-            sound_seeks: 0,
-            sound_slow_seeks: 0,
+            ..Self::default()
         }
     }
 }
 
 pub struct RenderedFrame {
+    /// CPU surface. In streaming mode the current image is on the GPU.
     pub surface: Arc<Surface>,
     pub report: FrameReport,
 }
@@ -793,6 +783,9 @@ pub struct Engine {
     pulses: BTreeSet<String>,
     cursor: (i64, i64),
     last_frame: Option<CompositorFrame>,
+    last_frame_revision: u64,
+    // Movie/subtitle pixels can change while the layer key and geometry stay equal.
+    redraw_pending: bool,
     last_surface: Option<Arc<Surface>>,
 
     last_screen: Option<(u64, u32, u32)>,
@@ -844,11 +837,12 @@ impl Engine {
             opts.tuning.font_fallback = true;
         }
 
+        let samples = TextureSamples::default();
         let requested_compat = opts.compat;
         let (boot_bundle, resolved_compat) = match requested_compat {
             CompatMode::Auto => {
                 project.set_checksum_policy(CompatMode::Strict.checksum_policy());
-                match boot(&project, &opts) {
+                match boot(&project, &opts, &samples) {
                     Ok(bundle) => (bundle, CompatMode::Strict),
                     Err(strict_failure) => {
                         log::warn!(
@@ -856,7 +850,7 @@ impl Engine {
                             "[boot] compat-mode=auto: strict startup failed; retrying loose: {strict_failure}"
                         );
                         project.set_checksum_policy(CompatMode::Loose.checksum_policy());
-                        match boot(&project, &opts) {
+                        match boot(&project, &opts, &samples) {
                             Ok(bundle) => (bundle, CompatMode::Loose),
                             Err(loose_failure) => {
                                 return Err(Failure::new(
@@ -874,7 +868,7 @@ impl Engine {
             }
             mode => {
                 project.set_checksum_policy(mode.checksum_policy());
-                (boot(&project, &opts)?, mode)
+                (boot(&project, &opts, &samples)?, mode)
             }
         };
         opts.compat = resolved_compat;
@@ -920,7 +914,8 @@ impl Engine {
         let boot_ms = boot_started.elapsed().as_secs_f64() * 1000.0;
 
         let renderer_started = Instant::now();
-        let store = TextureStore::new_with_tuning(Box::new(project.mount()?), CODEC, probe_order.clone(), opts.tuning);
+        let store = TextureStore::new_with_tuning(Box::new(project.mount()?), CODEC, probe_order.clone(), opts.tuning)
+            .with_samples(samples);
         let mut renderer = match opts.backend {
             Backend::Soft => Renderer::Soft(SoftRenderer::new_with_tuning(store, opts.tuning)),
             Backend::Wgpu => {
@@ -1117,6 +1112,8 @@ impl Engine {
             pulses: BTreeSet::new(),
             cursor: (0, 0),
             last_frame: None,
+            last_frame_revision: 0,
+            redraw_pending: false,
             last_surface: None,
             last_screen: None,
             last_report: FrameReport::empty(0),
@@ -1254,10 +1251,13 @@ impl Engine {
         &self.last_report
     }
 
+    /// Last CPU surface. In streaming mode call refresh_screen_surface first
+    /// to replace the reusable fallback with the current pixels.
     pub fn last_surface(&self) -> Option<&Surface> {
         self.last_surface.as_deref()
     }
 
+    /// Shared form of last_surface, with the same streaming refresh requirement.
     #[must_use]
     pub fn last_surface_shared(&self) -> Option<Arc<Surface>> {
         self.last_surface.as_ref().map(Arc::clone)
@@ -1506,6 +1506,9 @@ impl Engine {
     }
 
     pub fn render_phases(&self) -> Option<RenderPhases> {
+        if !self.last_report.rendered {
+            return None;
+        }
         match &self.renderer {
             Renderer::Wgpu { renderer, .. } => Some(renderer.render_phases()),
             Renderer::Soft(_) => None,
@@ -1655,9 +1658,11 @@ impl Engine {
             });
             vm.set_text_window(size);
         }
+        let vm_started = tick_started.elapsed();
         let chain = vm.tick_at(now_ms, &self.timeline);
 
         let t_vm = tick_started.elapsed();
+        let vm_ms = (t_vm - vm_started).as_secs_f64() * 1000.0;
         if self.renderer.prefetch_enabled() {
             vm.active_script_ids(&mut self.prefetch_scripts_scratch);
             if self.prefetch_scripts_scratch != self.prefetch_scripts {
@@ -1798,12 +1803,24 @@ impl Engine {
         }
         let t_after_text = tick_started.elapsed();
         let build_started = Instant::now();
-        let frame = self
-            .state
-            .as_ref()
-            .ok_or_else(|| Failure::runtime("engine not started"))?
-            .borrow()
-            .frame();
+        let (frame, revision, reused) = {
+            let gfx = self
+                .state
+                .as_ref()
+                .ok_or_else(|| Failure::runtime("engine not started"))?
+                .borrow();
+            let revision = gfx.frame_revision();
+            use yu_gfx::state::FrameRefresh;
+            let refresh = self.last_frame.as_mut().map_or(FrameRefresh::Rebuild, |previous| {
+                gfx.refresh_frame(previous, self.last_frame_revision)
+            });
+            let frame = if refresh == FrameRefresh::Rebuild {
+                gfx.frame()
+            } else {
+                self.last_frame.take().expect("frame just refreshed")
+            };
+            (frame, revision, refresh == FrameRefresh::Unchanged)
+        };
         self.last_frame_build_ms = build_started.elapsed().as_secs_f64() * 1000.0;
         let tick_ms = tick_started.elapsed().as_secs_f64() * 1000.0;
         if self.opts.tuning.tick_split && tick_ms >= 8.0 {
@@ -1812,7 +1829,7 @@ impl Engine {
                 "[ticksplit] frame={} total={:.1}ms vm={:.1} preload={:.1} movie={:.1} text={:.1} build={:.1} cmds={}",
                 self.frame,
                 tick_ms,
-                t_vm.as_secs_f64() * 1e3,
+                vm_ms,
                 (t_after_preload - t_vm).as_secs_f64() * 1e3,
                 (t_after_movie - t_after_preload).as_secs_f64() * 1e3,
                 (t_after_text - t_after_movie).as_secs_f64() * 1e3,
@@ -1820,14 +1837,21 @@ impl Engine {
                 commands_pumped
             );
         }
-        let drawable = frame_has_drawable_output(&frame);
+        let drawable = if reused {
+            self.last_report.drawable
+        } else {
+            frame_has_drawable_output(&frame)
+        };
 
-        let unchanged = self
-            .last_frame
-            .as_ref()
-            .is_some_and(|previous| frame.same_output(previous));
-        let will_render = (self.opts.render && !unchanged) || self.last_render_out.is_none();
+        let unchanged = reused
+            || self
+                .last_frame
+                .as_ref()
+                .is_some_and(|previous| frame.same_output(previous));
+        self.redraw_pending |= !unchanged;
+        let will_render = (self.opts.render && self.redraw_pending) || self.last_render_out.is_none();
 
+        let mut sweep_ms = 0.0;
         if will_render {
             let sweep_started = Instant::now();
             let mut missing_assets: Vec<Vec<u8>> = Vec::new();
@@ -1864,12 +1888,14 @@ impl Engine {
                     );
                 }
             }
+            sweep_ms = sweep_started.elapsed().as_secs_f64() * 1000.0;
         }
 
         let render_started = Instant::now();
 
         let (surface, report, screen, rendered_now) = if will_render {
             let out = self.renderer.render(&frame)?;
+            self.redraw_pending = false;
             self.last_render_out = Some(out.clone());
             (out.0, out.1, out.2, true)
         } else {
@@ -1896,6 +1922,7 @@ impl Engine {
         }
         self.last_screen = screen;
         let render_ms = render_started.elapsed().as_secs_f64() * 1000.0;
+        let capture_started = Instant::now();
         if let Renderer::Wgpu { renderer, .. } = &self.renderer {
             renderer.refresh_snapshot_registry();
         }
@@ -1904,7 +1931,6 @@ impl Engine {
             bridge.set_last_screen(Some(Arc::clone(&surface)));
         }
 
-        let capture_started = Instant::now();
         if let Some(bridge) = &self.capture_bridge {
             let fresh = bridge.0.borrow_mut().observe(&frame);
             if !fresh.is_empty() {
@@ -1936,7 +1962,7 @@ impl Engine {
         }
         self.last_capture_ms = capture_started.elapsed().as_secs_f64() * 1000.0;
 
-        let out = FrameReport {
+        let mut out = FrameReport {
             frame: frame.frame,
             ops: report.ops_total as u32,
             skipped: report.skipped_ops_total,
@@ -1945,9 +1971,13 @@ impl Engine {
             layers: report.layers as u32,
             active_layers: report.active_layers as u32,
             visible: report.visible_layers as u32,
+            vm_ms,
             tick_ms,
+            sweep_ms,
             render_ms,
-            ms: tick_ms + render_ms,
+            capture_ms: self.last_capture_ms,
+            ms: 0.0,
+            rendered: rendered_now,
             drawable,
             clock_ms: now_ms,
             lag_ms: self.last_clock_drop_ms,
@@ -1961,12 +1991,14 @@ impl Engine {
             sound_slow_seeks: u32::try_from(sound_stats.slow_seeks).unwrap_or(u32::MAX),
         };
         self.accumulate_frame_diags(&frame);
+        self.last_frame_revision = revision;
         self.last_frame = Some(frame);
         self.last_surface = Some(Arc::clone(&surface));
-        self.last_report = out.clone();
         self.last_render = Some(report);
         push_history(&mut self.tick_history, tick_ms);
         push_history(&mut self.render_history, render_ms);
+        out.ms = tick_started.elapsed().as_secs_f64() * 1000.0;
+        self.last_report = out.clone();
         Ok(RenderedFrame { surface, report: out })
     }
 
@@ -2325,6 +2357,7 @@ impl Engine {
         let mut spare_frame = None;
         if let Some((width, height, rgba)) = pixels {
             spare_frame = self.renderer.textures_mut().insert_rgba(MOVIE_KEY, width, height, rgba);
+            self.redraw_pending = true;
         }
         let geometry = vm.movie_state().geometry;
         let (win_w, win_h) = (self.viewport.width as f64, self.viewport.height as f64);
@@ -2443,6 +2476,7 @@ impl Engine {
             .renderer
             .textures_mut()
             .insert_rgba(SUBTITLE_KEY, bitmap.width, bitmap.height, bitmap.rgba);
+        self.redraw_pending = true;
 
         let (win_w, win_h) = (i64::from(self.viewport.width), i64::from(self.viewport.height));
         let margin = ((60 * win_h) / 806).max(8);
@@ -2998,7 +3032,7 @@ impl Engine {
             viewport,
             capture_bridge,
             ..
-        } = boot(&self.project, &restart_opts)?;
+        } = boot(&self.project, &restart_opts, &self.renderer.textures_mut().samples())?;
         self.boot_ms = started.elapsed().as_secs_f64() * 1000.0;
         self.vm = Some(vm);
         self.state = Some(state);
@@ -3035,9 +3069,21 @@ impl Engine {
 
     pub fn write_png(&self, path: &std::path::Path) -> CliResult<usize> {
         let surface = self
-            .last_surface
-            .as_deref()
+            .last_surface()
             .ok_or_else(|| Failure::runtime("no frame to write"))?;
+        // A streamed frame's CPU surface can be a placeholder. Only a screenshot
+        // request needs to wait for a current, opaque copy of the screen.
+        let pixels;
+        let surface = match (&self.renderer, self.last_screen) {
+            (Renderer::Wgpu { renderer, .. }, Some(_)) => {
+                pixels = renderer
+                    .snapshot_source()
+                    .read_screen()
+                    .ok_or_else(|| Failure::runtime("screen readback failed while writing PNG"))?;
+                &pixels
+            }
+            _ => surface,
+        };
         if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent)
                 .map_err(|e| Failure::runtime(format!("failed to create {}: {e}", parent.display())))?;
@@ -3272,20 +3318,34 @@ struct BootBundle {
 
 struct StoreSampler {
     store: TextureStore,
+    samples: TextureSamples,
 }
 
 impl StoreSampler {
+    fn inspect<T>(&mut self, texture: &TextureRef, read: impl FnOnce(&Texture) -> T) -> Option<T> {
+        if let TextureRef::Asset(key) = texture {
+            if let Some(tex) = self.samples.get(key) {
+                return Some(read(&tex));
+            }
+            // This auxiliary store has no render-frame loop of its own. Give
+            // it a chance to evict cold entries before decoding another miss.
+            if !self.store.cached(key) {
+                self.store.begin_frame();
+                let _ = self.store.take_evicted_keys();
+            }
+        }
+        self.store.resolve_ref(texture).ok().map(read)
+    }
+
     fn resolve_size(&mut self, texture: &TextureRef) -> Option<(u32, u32)> {
-        let texture = self.store.resolve_ref(texture).ok()?;
-        Some((texture.width, texture.height))
+        self.inspect(texture, |tex| (tex.width, tex.height))
     }
 
     fn resolve_pixel(&mut self, texture: &TextureRef, x: i64, y: i64) -> Option<[u8; 4]> {
         if x < 0 || y < 0 {
             return None;
         }
-        let texture = self.store.resolve_ref(texture).ok()?;
-        texture.pixel(x as u32, y as u32)
+        self.inspect(texture, |tex| tex.pixel(x as u32, y as u32)).flatten()
     }
 }
 
@@ -3317,7 +3377,7 @@ fn resolve_math3d_scale(opts: &EngineOptions, project: &Project) -> f64 {
     }
 }
 
-fn boot(project: &Project, opts: &EngineOptions) -> CliResult<BootBundle> {
+fn boot(project: &Project, opts: &EngineOptions, samples: &TextureSamples) -> CliResult<BootBundle> {
     let boot_started = Instant::now();
 
     struct ResetBootProgress;
@@ -3480,15 +3540,19 @@ fn boot(project: &Project, opts: &EngineOptions) -> CliResult<BootBundle> {
     }
     let mut gfx_host = GfxHost::new(state.clone());
 
+    // The sampler and save capture never submit speculative jobs.
+    let mut auxiliary_tuning = opts.tuning;
+    auxiliary_tuning.prefetch = false;
     if let Ok(source) = project.open_source() {
         gfx_host.set_texture_sampler(Box::new(StoreSampler {
-            store: TextureStore::new_with_tuning(source, CODEC, probe_order.clone(), opts.tuning),
+            store: TextureStore::new_with_tuning(source, CODEC, probe_order.clone(), auxiliary_tuning),
+            samples: samples.clone(),
         }));
     }
 
     let capture_bridge = if let Ok(source) = project.open_source() {
         let capture = Rc::new(RefCell::new(crate::capture::GfxCapture::new(
-            TextureStore::new_with_tuning(source, CODEC, probe_order.clone(), opts.tuning),
+            TextureStore::new_with_tuning(source, CODEC, probe_order.clone(), auxiliary_tuning),
             project.overlay().clone(),
         )));
         gfx_host.set_layer_capture(Box::new(crate::capture::SharedCapture(capture.clone())));

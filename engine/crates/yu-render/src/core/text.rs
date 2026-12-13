@@ -58,10 +58,10 @@ fn touch_rect(dirty: &mut Option<TextRect>, x: i32, y: i32, w: i32, h: i32, sw: 
     });
 }
 
-fn incremental_identity(prev: u64, revision: u64, visible: u64, base_key: u64) -> u64 {
+fn incremental_identity(prev: u64, revision: u64, content: u64, base_key: u64) -> u64 {
     let mut h = prev ^ 0x9e37_79b9_7f4a_7c15;
     h = (h ^ revision).wrapping_mul(0x100_0000_01b3);
-    h = (h ^ visible).wrapping_mul(0x100_0000_01b3);
+    h = (h ^ content).wrapping_mul(0x100_0000_01b3);
     (h ^ base_key).wrapping_mul(0x100_0000_01b3)
 }
 
@@ -314,7 +314,7 @@ pub fn text_base_key(texture: &TextureRef, override_hash: Option<u64>) -> u64 {
     h
 }
 
-fn layout_header(layout: &TextLayoutFrame) -> u64 {
+pub(crate) fn layout_header(layout: &TextLayoutFrame) -> u64 {
     let mut hasher = rustc_hash::FxHasher::default();
     layout.origin.hash(&mut hasher);
     layout.style.hash(&mut hasher);
@@ -325,18 +325,23 @@ fn layout_header(layout: &TextLayoutFrame) -> u64 {
 fn layout_prefix(layout: &TextLayoutFrame, len: usize) -> u64 {
     let mut hasher = rustc_hash::FxHasher::default();
     len.hash(&mut hasher);
-    for glyph in layout.glyphs.iter().take(len) {
-        glyph.bytes.hash(&mut hasher);
-        glyph.codec.hash(&mut hasher);
-        glyph.x.hash(&mut hasher);
-        glyph.y.hash(&mut hasher);
-        glyph.width.hash(&mut hasher);
-        glyph.height.hash(&mut hasher);
-        glyph.style.hash(&mut hasher);
-        glyph.draw_mode.hash(&mut hasher);
-        glyph.bno.hash(&mut hasher);
-    }
+    hash_glyphs(&mut hasher, &layout.glyphs[..len]);
     hasher.finish()
+}
+
+pub(crate) fn hash_glyphs(hasher: &mut rustc_hash::FxHasher, glyphs: &[yu_gfx::TextGlyph]) {
+    for glyph in glyphs {
+        glyph.bytes.hash(hasher);
+        glyph.codec.hash(hasher);
+        glyph.full.hash(hasher);
+        glyph.x.hash(hasher);
+        glyph.y.hash(hasher);
+        glyph.width.hash(hasher);
+        glyph.height.hash(hasher);
+        glyph.style.hash(hasher);
+        glyph.draw_mode.hash(hasher);
+        glyph.bno.hash(hasher);
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -1553,9 +1558,27 @@ impl TextComposer {
         images: &BTreeMap<Vec<u8>, Rc<Texture>>,
         resolve_base: impl FnOnce() -> Result<Rc<Texture>, String>,
     ) -> Result<(Option<ComposedLayer>, TextPaintStats), String> {
+        self.compose_layer_with_base(layer, revision, base_key, base_dims, draws, layout, images, |_| {
+            resolve_base()
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn compose_layer_with_base(
+        &mut self,
+        layer: &LayerId,
+        revision: u64,
+        base_key: u64,
+        base_dims: (u32, u32),
+        draws: &[&TextDraw],
+        layout: Option<&TextLayoutFrame>,
+        images: &BTreeMap<Vec<u8>, Rc<Texture>>,
+        resolve_base: impl FnOnce(&mut Self) -> Result<Rc<Texture>, String>,
+    ) -> Result<(Option<ComposedLayer>, TextPaintStats), String> {
         if layout.is_some() && !draws.is_empty() {
+            let base = resolve_base(self);
             self.forget_compose_cache(layer);
-            let base = resolve_base()?;
+            let base = base?;
             let (texture, stats) = self.compose_layer_refs_assets(&base, draws, layout, images);
             let composed = texture.map(|texture| ComposedLayer {
                 hash: content_hash_rgba(texture.width, texture.height, &texture.rgba),
@@ -1645,7 +1668,8 @@ impl TextComposer {
                                 let paint_t = t0.elapsed();
                                 let h0 = Instant::now();
 
-                                let hash = incremental_identity(hit.hash, revision, visible as u64, base_key);
+                                let prefix = layout_prefix(layout, visible);
+                                let hash = incremental_identity(hit.hash, revision, prefix, base_key);
                                 let hash_t = h0.elapsed();
                                 self.frame_stats.paint_ms += paint_t.as_secs_f64() * 1e3;
                                 self.frame_stats.hash_ms += hash_t.as_secs_f64() * 1e3;
@@ -1661,7 +1685,7 @@ impl TextComposer {
                                         texture: texture.clone(),
                                         kind: CachedKind::Layout {
                                             header,
-                                            prefix: layout_prefix(layout, visible),
+                                            prefix,
                                             visible,
                                             stats: LayoutStats::of(&stats),
                                         },
@@ -1697,7 +1721,7 @@ impl TextComposer {
             self.frame_stats.full_bakes += 1;
             let b0 = Instant::now();
             let r0 = Instant::now();
-            let base = resolve_base()?;
+            let base = resolve_base(self)?;
             self.frame_stats.base_ms += r0.elapsed().as_secs_f64() * 1e3;
             let base = match Rc::try_unwrap(base) {
                 Ok(texture) => texture,
@@ -1756,11 +1780,13 @@ impl TextComposer {
         });
 
         if let Some(hit) = self.compose_cache.get_mut(layer) {
-            if matches!(hit.kind, CachedKind::Draws { .. })
-                && hit.revision == revision
+            if hit.revision == revision
                 && hit.base_key == base_key
                 && hit.texture.width == base_dims.0
                 && hit.texture.height == base_dims.1
+                && !image_missing
+                && matches!(&hit.kind, CachedKind::Draws { baked }
+                    if baked.len() == draws.len() && baked.iter().zip(draws).all(|(key, draw)| key.matches_draw(draw)))
             {
                 self.cache_clock += 1;
                 hit.last_use = self.cache_clock;
@@ -1782,6 +1808,7 @@ impl TextComposer {
                     hit.base_key == base_key
                         && hit.texture.width == base_dims.0
                         && hit.texture.height == base_dims.1
+                        && !image_missing
                         && draws.len() > baked.len()
                         && draws[..baked.len()]
                             .iter()
@@ -1811,7 +1838,12 @@ impl TextComposer {
                 let paint_t = t0.elapsed();
                 let h0 = Instant::now();
 
-                let hash = incremental_identity(hit.hash, revision, draws.len() as u64, base_key);
+                // A replay can reuse the same revision and prefix with a different tail.
+                let mut tail = rustc_hash::FxHasher::default();
+                for draw in &draws[baked_len..] {
+                    draw.fingerprint().hash(&mut tail);
+                }
+                let hash = incremental_identity(hit.hash, revision, tail.finish(), base_key);
                 let hash_t = h0.elapsed();
                 self.frame_stats.paint_ms += paint_t.as_secs_f64() * 1e3;
                 self.frame_stats.hash_ms += hash_t.as_secs_f64() * 1e3;
@@ -1820,18 +1852,6 @@ impl TextComposer {
                 baked.extend(draws[baked_len..].iter().map(|d| d.dedup_key()));
                 let bytes = texture.rgba.len() as u64;
                 let texture = Rc::new(texture);
-                if image_missing {
-                    self.cache_bytes = self.cache_bytes.saturating_sub(hit.bytes);
-                    return Ok((
-                        Some(ComposedLayer {
-                            texture,
-                            hash,
-                            dirty: None,
-                            prev_hash: None,
-                        }),
-                        stats,
-                    ));
-                }
                 self.cache_bytes = self.cache_bytes + bytes - hit.bytes;
                 self.cache_clock += 1;
                 self.compose_cache.insert(
@@ -1862,7 +1882,7 @@ impl TextComposer {
         self.frame_stats.full_bakes += 1;
         let b0 = Instant::now();
         let r0 = Instant::now();
-        let base = resolve_base()?;
+        let base = resolve_base(self)?;
         self.frame_stats.base_ms += r0.elapsed().as_secs_f64() * 1e3;
         let (out, stats) = self.compose_layer_refs_assets(&base, draws, None, images);
         let Some(texture) = out else {
@@ -2427,6 +2447,56 @@ mod image_glyph_tests {
                 tint,
             }),
         }
+    }
+
+    #[test]
+    fn text_group_lazy_base_and_same_revision_replay() {
+        let mut composer = TextComposer::new();
+        let layer = LayerId::new(b"T".to_vec());
+        let a = image_draw(0, 0, None);
+        let b = image_draw(2, 0, None);
+        let c = image_draw(4, 0, None);
+        let images = BTreeMap::from([(
+            b"g".to_vec(),
+            Rc::new(Texture {
+                width: 2,
+                height: 2,
+                rgba: vec![255; 16],
+            }),
+        )]);
+        let base = Rc::new(Texture {
+            width: 8,
+            height: 4,
+            rgba: vec![0; 8 * 4 * 4],
+        });
+        let calls = std::cell::Cell::new(0);
+        let mut render = |draws: &[&TextDraw], key| {
+            let result = composer
+                .compose_layer_with_base(&layer, 7, key, (8, 4), draws, None, &images, |text| {
+                    calls.set(calls.get() + 1);
+                    text.store_base(&layer, key, Rc::clone(&base));
+                    Ok(Rc::clone(&base))
+                })
+                .unwrap()
+                .0
+                .unwrap();
+            let (expected, _) = composer.compose_layer_refs_assets(&base, draws, None, &images);
+            assert_eq!(result.texture.rgba, expected.unwrap().rgba);
+            result
+        };
+        let first = render(&[&a], 1);
+        assert_eq!(render(&[&a], 1).hash, first.hash);
+        let ab = render(&[&a, &b], 1);
+        assert_eq!(ab.prev_hash, Some(first.hash));
+        assert_eq!(calls.get(), 1, "neither a cache hit nor an append needs a base");
+        let ac = render(&[&a, &c], 1);
+        assert_eq!(calls.get(), 2, "same revision and length, different contents");
+        render(&[&a], 1);
+        let replay = render(&[&a, &c], 1);
+        assert_ne!(ab.hash, replay.hash, "two different suffixes must not alias on upload");
+        assert_eq!(ac.texture.rgba, replay.texture.rgba);
+        render(&[&a, &c], 2);
+        assert_eq!(calls.get(), 4, "both truncation and a base change require a rebake");
     }
 
     #[test]

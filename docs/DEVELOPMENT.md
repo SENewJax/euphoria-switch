@@ -50,7 +50,19 @@ cd .. && ./target/fast/euphoria-perf game            # regular scenarios
 ./target/fast/euphoria-perf game --baseline target/perf/baseline.json
 ```
 
+The performance tool records `timing_basis=tick_wall`. Percentiles and slow frames cover the
+whole desktop engine tick. The CSV described in [Configuration](CONFIGURATION.md#frame-timing)
+adds Switch presentation and pacing. Compare older baselines using their wall-clock fields.
+`vm_ms` measures VM execution directly. The synchronous missing-asset sweep contributes to
+both `sweep_ms` and `preload_ms`, so avoid summing them.
+
 ## Switch smoke
 
 Build the NSP and run the checklist in [SHADER-SMOKE.md](SHADER-SMOKE.md) on hardware; it verifies
 that every shader the runtime requests was precompiled.
+
+To test the optional tiled GPU text path, build with `YU_SWITCH_GPU_TEXT=1` in the environment
+of `switch/docker-build.sh` or `switch/build.sh`. It uses separate sampled and write-only
+textures and preserves glyph order inside each tile. Unsupported layouts, generated backgrounds
+and multi-page glyph batches retain the CPU fallback. Compare dialogue, backlog scrolling,
+overlapping outlines and transparent text against a default build before enabling this on hardware.

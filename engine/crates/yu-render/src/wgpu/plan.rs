@@ -1,4 +1,5 @@
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use rustc_hash::FxHashMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::rc::Rc;
 use std::sync::Arc;
 
@@ -18,7 +19,7 @@ use crate::wgpu::passes::{
 };
 use crate::wgpu::pipelines::PipelineCache;
 use crate::wgpu::surfaces::{Content, Contents, LayerSurfaces, TexRef};
-use crate::wgpu::textures::{DeferredSnapshot, TargetSet, TextureCache, Vertex};
+use crate::wgpu::textures::{DeferredSnapshot, TargetSet, TextureCache};
 
 fn pass_trace() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
@@ -102,7 +103,7 @@ struct SnapshotDedupKey {
     full: bool,
 }
 
-fn plan_reads(frame: &CompositorFrame, layers: &HashMap<&LayerId, &Layer>) -> PlanReads {
+fn plan_reads(frame: &CompositorFrame, layers: &FxHashMap<&LayerId, &Layer>) -> PlanReads {
     let mut reads = PlanReads {
         snapshots: BTreeSet::new(),
         layers: BTreeSet::new(),
@@ -255,6 +256,7 @@ pub(crate) fn plan(
     text_gpu: &mut Option<crate::wgpu::text_gpu::TextGpuRenderer>,
     force_bilinear_scale: bool,
     tuning: crate::core::RenderTuning,
+    scratch: FramePlan,
 ) -> Result<(FramePlan, RenderReport, RenderPhases), Diag> {
     let started = std::time::Instant::now();
     surfaces.begin_frame(frame.frame);
@@ -288,17 +290,21 @@ pub(crate) fn plan(
     let trace_geometry = tuning.render_trace_geometry;
 
     let mut acc = Accum::new(frame);
-    let mut vertices: Vec<Vertex> = Vec::new();
-    let mut passes: Vec<PlannedPass> = Vec::new();
-    let mut aux: Vec<wgpu::BindGroup> = Vec::new();
-    let mut views: BTreeMap<u64, wgpu::TextureView> = BTreeMap::new();
-    let mut textures_map: BTreeMap<u64, wgpu::Texture> = BTreeMap::new();
+    let FramePlan {
+        mut vertices,
+        mut passes,
+        mut sprites,
+        aux_bind_groups: mut aux,
+        mut views,
+        textures: mut textures_map,
+        mut transition_bind_groups,
+        mut transition_buffers,
+        mut text_jobs,
+    } = scratch;
     let mut keepalive: BTreeMap<u64, Rc<TexRef>> = BTreeMap::new();
     let mut bases: BTreeMap<(LayerId, u64), Rc<TexRef>> = BTreeMap::new();
     let mut contents: Contents = Contents::new();
     let mut chain_index: BTreeMap<LayerId, usize> = BTreeMap::new();
-    let mut transition_bind_groups: Vec<wgpu::BindGroup> = Vec::new();
-    let mut transition_buffers: Vec<wgpu::Buffer> = Vec::new();
 
     for layer in plan_layers {
         let token = base_token_of(frame, targets, &layer.id, Some(layer), None);
@@ -389,7 +395,8 @@ pub(crate) fn plan(
         .map(|(id, _)| id)
         .collect();
 
-    let layer_index: HashMap<&LayerId, &Layer> = plan_layers.iter().map(|layer| (&layer.id, layer.as_ref())).collect();
+    let layer_index: FxHashMap<&LayerId, &Layer> =
+        plan_layers.iter().map(|layer| (&layer.id, layer.as_ref())).collect();
 
     let reads = if targets.defer_enabled() {
         plan_reads(frame, &layer_index)
@@ -569,7 +576,6 @@ pub(crate) fn plan(
     if let Some(gpu_text) = text_gpu.as_mut() {
         gpu_text.begin_frame();
     }
-    let mut text_jobs: Vec<crate::wgpu::text_gpu::TextGpuJob> = Vec::new();
     let (text_cpu_base_us, text_cpu_info, text_gpu_stats) = apply_text(
         ctx,
         frame,
@@ -592,6 +598,20 @@ pub(crate) fn plan(
 
     let mark_text_done = started.elapsed();
 
+    // Offscreen targets survive a frame. Only reuse pixels if each target has a
+    // single writer and no earlier copy/snapshot pass can have overwritten it.
+    let mut groups = rustc_hash::FxHashSet::default();
+    let isolated = frame.passes.iter().all(|pass| match &pass.target {
+        PassTarget::Texture(_) => false,
+        PassTarget::Offscreen(id) => groups.insert(id),
+        PassTarget::Screen => true,
+    });
+    if !isolated {
+        sprites.clear();
+    } else if sprites.len() < groups.len() {
+        sprites.resize_with(groups.len(), Default::default);
+    }
+    let mut slot = 0;
     for pass in &frame.passes {
         let PassTarget::Offscreen(id) = &pass.target else {
             continue;
@@ -605,7 +625,7 @@ pub(crate) fn plan(
             }
             continue;
         }
-        targets.ensure_offscreen(ctx, id, width, height, pipelines)?;
+        let target = targets.ensure_offscreen(ctx, id, width, height, pipelines)?.id;
         let mut planned = PlannedPass {
             target: Some(PlannedTarget::Offscreen(id.clone())),
             clear: clear_color(pass.clear.unwrap_or(Clear::explicit([0, 0, 0, 0]))),
@@ -633,8 +653,18 @@ pub(crate) fn plan(
                 counted: true,
                 trace_geometry,
             };
-            for op in &pass.ops {
-                planner.plan_op(op, &mut planned)?;
+            if isolated {
+                let retained = sprites[slot].plan(&mut planner, &pass.ops, &mut planned, target)?;
+                slot += 1;
+                if retained {
+                    vertices.truncate(planned.first_vertex as usize);
+                    acc.offscreen_passes += 1;
+                    continue;
+                }
+            } else {
+                for op in &pass.ops {
+                    planner.plan_op(op, &mut planned)?;
+                }
             }
         }
         passes.push(planned);
@@ -648,7 +678,7 @@ pub(crate) fn plan(
         }
         acc.passes += 1;
         let (width, height) = (frame.viewport.width, frame.viewport.height);
-        targets.ensure_screen(ctx, width, height, pipelines)?;
+        let target = targets.ensure_screen(ctx, width, height, pipelines)?.id;
         if let Some(screen) = targets.screen() {
             views.insert(screen.id, screen.view.clone());
         }
@@ -679,8 +709,16 @@ pub(crate) fn plan(
                 counted: true,
                 trace_geometry,
             };
-            for op in &pass.ops {
-                planner.plan_op(op, &mut planned)?;
+            if pass.ops.len() <= 1 || !isolated {
+                for op in &pass.ops {
+                    planner.plan_op(op, &mut planned)?;
+                }
+            } else {
+                if slot == sprites.len() {
+                    sprites.push(Default::default());
+                }
+                sprites[slot].plan(&mut planner, &pass.ops, &mut planned, target)?;
+                slot += 1;
             }
         }
         passes.push(planned);
@@ -697,6 +735,7 @@ pub(crate) fn plan(
         });
     }
 
+    sprites.truncate(if isolated { slot } else { 0 });
     let t_text = mark_text_done - mark_text;
 
     surfaces.retain_failed_image_prefixes(&acc.failed_targets);
@@ -819,6 +858,7 @@ pub(crate) fn plan(
     Ok((
         FramePlan {
             passes,
+            sprites,
             vertices,
             transition_bind_groups,
             transition_buffers,
@@ -836,7 +876,7 @@ pub(crate) fn plan(
 fn apply_image(
     ctx: &GpuContext,
     frame: &CompositorFrame,
-    layers: &HashMap<&LayerId, &Layer>,
+    layers: &FxHashMap<&LayerId, &Layer>,
     textures: &mut TextureStore,
     gpu: &mut TextureCache,
     pipelines: &mut PipelineCache,
@@ -1032,7 +1072,7 @@ fn apply_image(
 fn resolve_target_base(
     ctx: &GpuContext,
     frame: &CompositorFrame,
-    layers: &HashMap<&LayerId, &Layer>,
+    layers: &FxHashMap<&LayerId, &Layer>,
     textures: &mut TextureStore,
     gpu: &mut TextureCache,
     targets: &TargetSet,
@@ -1132,7 +1172,7 @@ fn resolve_target_base(
 fn resolve_source(
     ctx: &GpuContext,
     frame: &CompositorFrame,
-    layers: &HashMap<&LayerId, &Layer>,
+    layers: &FxHashMap<&LayerId, &Layer>,
     textures: &mut TextureStore,
     gpu: &mut TextureCache,
     targets: &TargetSet,
@@ -1356,11 +1396,27 @@ fn materialize(
     })
 }
 
+// Advance the MSVC LCG once per pass to its starting block. Per-pixel work in
+// the fragment shader now depends only on the local block index.
+fn diffusion_seed(mut blocks: u32) -> u32 {
+    let (mut mul, mut add) = (0x343fd_u32, 0x269ec3_u32);
+    let mut seed = 1_u32;
+    while blocks != 0 {
+        if blocks & 1 != 0 {
+            seed = seed.wrapping_mul(mul).wrapping_add(add);
+        }
+        add = add.wrapping_mul(mul.wrapping_add(1));
+        mul = mul.wrapping_mul(mul);
+        blocks >>= 1;
+    }
+    seed
+}
+
 #[allow(clippy::too_many_arguments)]
 fn apply_image_pixels(
     ctx: &GpuContext,
     frame: &CompositorFrame,
-    layers: &HashMap<&LayerId, &Layer>,
+    layers: &FxHashMap<&LayerId, &Layer>,
     textures: &mut TextureStore,
     gpu: &mut TextureCache,
     pipelines: &mut PipelineCache,
@@ -1940,31 +1996,36 @@ fn apply_image_pixels(
         pipelines
             .ensure_transform_pipeline(ctx)
             .map_err(|d| format!("{}: {}", d.code, d.detail))?;
-        let mut current = base.tex.clone();
+        // Each pass overwrites the entire image and the next pass is its sole
+        // reader. Keep both destinations distinct from the original texture.
+        let pair = [
+            surfaces.acquire(ctx, width, height, "diffusion forward")?,
+            surfaces.acquire(ctx, width, height, "diffusion reverse")?,
+        ];
+        let mut current = &base.tex;
         for it in 0..passes {
             let nx = (x1 - it + 1) / 2;
             if nx <= 0 {
                 break;
             }
-            for dir in 0..2u32 {
-                let out = surfaces.acquire(ctx, width, height, "diffusion pass")?;
-                let base_k = surfaces.diffusion_blocks();
+            for (dir, out) in pair.iter().enumerate() {
+                let seed = diffusion_seed(surfaces.diffusion_blocks());
                 let bind = pipelines
                     .create_transform_bind_group_n(
                         ctx,
                         &current.view,
                         [20, 0, 0, 0],
                         [0.0; 4],
-                        [dir, it as u32, base_k, nx as u32],
+                        [dir as u32, it as u32, seed, nx as u32],
                     )
                     .map_err(|diag| format!("{}: {}", diag.code, diag.detail))?;
-                writes.fullscreen(&out, bind, AuxPipeline::Transform);
+                writes.fullscreen(out, bind, AuxPipeline::Transform);
                 surfaces.stats_mut().surface_passes += 1;
                 surfaces.advance_diffusion_blocks((rows * nx) as u32);
                 current = out;
             }
         }
-        let content = finish_content(surfaces, current, width, height, base.display, None);
+        let content = finish_content(surfaces, Rc::clone(current), width, height, base.display, None);
         surfaces.set_content(target, content.clone());
         contents.insert(target.clone(), content);
         return Ok(());
@@ -1983,18 +2044,20 @@ fn apply_image_pixels(
         pipelines
             .ensure_transform_pipeline(ctx)
             .map_err(|d| format!("{}: {}", d.code, d.detail))?;
-        let mid = surfaces.acquire(ctx, width, height, "blur horizontal")?;
-        let out = surfaces.acquire(ctx, width, height, "blur vertical")?;
-        let bind_x = pipelines
-            .create_transform_bind_group(ctx, &base.tex.view, [10, radius, 0, 0], [0.0; 4])
-            .map_err(|diag| format!("{}: {}", diag.code, diag.detail))?;
-        writes.fullscreen(&mid, bind_x, AuxPipeline::Transform);
-        let bind_y = pipelines
-            .create_transform_bind_group(ctx, &mid.view, [11, radius, 0, 0], [0.0; 4])
-            .map_err(|diag| format!("{}: {}", diag.code, diag.detail))?;
-        writes.fullscreen(&out, bind_y, AuxPipeline::Transform);
-        surfaces.stats_mut().surface_passes += 2;
-        let content = finish_content(surfaces, out, width, height, base.display, None);
+        let mut current = Rc::clone(&base.tex);
+        for (mode, extent, label) in [(10, width, "blur horizontal"), (11, height, "blur vertical")] {
+            if extent == 1 && (mode == 10 || width > 1) {
+                continue;
+            }
+            let out = surfaces.acquire(ctx, width, height, label)?;
+            let bind = pipelines
+                .create_transform_bind_group(ctx, &current.view, [mode, radius, 0, 0], [0.0; 4])
+                .map_err(|diag| format!("{}: {}", diag.code, diag.detail))?;
+            writes.fullscreen(&out, bind, AuxPipeline::Transform);
+            current = out;
+            surfaces.stats_mut().surface_passes += 1;
+        }
+        let content = finish_content(surfaces, current, width, height, base.display, None);
         surfaces.set_content(target, content.clone());
         contents.insert(target.clone(), content);
         return Ok(());
@@ -2228,7 +2291,7 @@ fn finish_content(
 fn apply_copy(
     ctx: &GpuContext,
     frame: &CompositorFrame,
-    layers: &HashMap<&LayerId, &Layer>,
+    layers: &FxHashMap<&LayerId, &Layer>,
     textures: &mut TextureStore,
     gpu: &mut TextureCache,
     pipelines: &mut PipelineCache,
@@ -2600,7 +2663,7 @@ fn backbuffer_content(
 fn screen_snapshot_content(
     ctx: &GpuContext,
     frame: &CompositorFrame,
-    layers: &HashMap<&LayerId, &Layer>,
+    layers: &FxHashMap<&LayerId, &Layer>,
     snapshot: &ScreenSnapshot,
     textures: &mut TextureStore,
     gpu: &mut TextureCache,
@@ -2683,7 +2746,7 @@ fn screen_snapshot_content(
         let mut no_gpu: Option<crate::wgpu::text_gpu::TextGpuRenderer> = None;
         let mut jobs = Vec::new();
 
-        let snap_layers: HashMap<&LayerId, &Layer> = snap_frame
+        let snap_layers: FxHashMap<&LayerId, &Layer> = snap_frame
             .layers
             .iter()
             .map(|layer| (&layer.id, layer.as_ref()))
@@ -2765,7 +2828,7 @@ fn compose_group_content(
     {
         let mut local = Accum::new(frame);
 
-        let group_layers: HashMap<&LayerId, &Layer> =
+        let group_layers: FxHashMap<&LayerId, &Layer> =
             frame.layers.iter().map(|layer| (&layer.id, layer.as_ref())).collect();
         let mut planner = Planner {
             ctx,
@@ -2803,6 +2866,7 @@ fn compose_group_content(
 #[derive(Default)]
 pub(crate) struct TextUploads {
     layers: BTreeMap<LayerId, (u64, Rc<TexRef>)>,
+    groups: TextGroups,
 }
 
 impl TextUploads {
@@ -2810,6 +2874,7 @@ impl TextUploads {
         let mut removed = Vec::new();
         removed.extend(self.layers.values().map(|(_, tex)| tex.id));
         self.layers.clear();
+        self.groups = TextGroups::default();
         removed
     }
 
@@ -2840,73 +2905,77 @@ fn text_gpu_identity(revision: u64, signature: u64, raw_hash: u64, base_key: u64
     hash
 }
 
-fn text_signature(draws: &[&yu_gfx::TextDraw], layout: Option<&yu_gfx::TextLayoutFrame>, dims: (u32, u32)) -> u64 {
-    let mut hash = 0xcbf2_9ce4_8422_2325u64;
-    fnv_mix(&mut hash, u64::from(dims.0));
-    fnv_mix(&mut hash, u64::from(dims.1));
-    for draw in draws {
-        fnv_bytes(&mut hash, &draw.bytes);
-        fnv_mix(&mut hash, draw.x as u64);
-        fnv_mix(&mut hash, draw.y as u64);
-        fnv_mix(&mut hash, draw.set as u64);
-        fnv_mix(&mut hash, draw.bno.map_or(u64::MAX, |v| v as u64));
-        fnv_mix(&mut hash, u64::from(draw.style.color));
-        fnv_mix(&mut hash, draw.style.size_x as u64);
-        fnv_mix(&mut hash, draw.style.size_y as u64);
-        fnv_mix(&mut hash, u64::from(draw.style.bold));
-        fnv_mix(&mut hash, u64::from(draw.style.antialias));
-        fnv_mix(&mut hash, draw.style.draw_mode as u64);
-        fnv_mix(&mut hash, draw.style.gradation as u64);
-        if let Some(name) = &draw.style.name {
-            fnv_bytes(&mut hash, name);
-        }
-        fnv_mix(&mut hash, draw.style.font_no.map_or(u64::MAX, |v| v as u64));
-        if let Some(image) = &draw.image {
-            fnv_bytes(&mut hash, &image.asset);
-            fnv_mix(&mut hash, u64::from(image.width));
-            fnv_mix(&mut hash, u64::from(image.height));
-            fnv_mix(&mut hash, image.tint.map_or(u64::MAX, u64::from));
+#[derive(Default)]
+struct TextGroup {
+    indices: Vec<usize>,
+    draws_hash: u64,
+}
 
-            if let Some((cx, cy, cw, ch)) = image.cell {
-                fnv_mix(&mut hash, u64::from(cx));
-                fnv_mix(&mut hash, u64::from(cy));
-                fnv_mix(&mut hash, u64::from(cw));
-                fnv_mix(&mut hash, u64::from(ch));
-            } else {
-                fnv_mix(&mut hash, u64::MAX);
+impl TextGroup {
+    fn signature(&self, dims: (u32, u32), layout_hash: Option<u64>) -> u64 {
+        let mut hash = self.draws_hash;
+        fnv_mix(&mut hash, self.indices.len() as u64);
+        fnv_mix(&mut hash, u64::from(dims.0) << 32 | u64::from(dims.1));
+        if let Some(layout_hash) = layout_hash {
+            fnv_mix(&mut hash, layout_hash);
+        }
+        hash
+    }
+}
+
+#[derive(Default)]
+struct TextGroups {
+    source: Option<Arc<[yu_gfx::TextDraw]>>,
+    layout_target: Option<LayerId>,
+    targets: BTreeMap<LayerId, TextGroup>,
+    glyphs: Vec<yu_gfx::TextGlyph>,
+    glyph_hash: rustc_hash::FxHasher,
+}
+
+impl TextGroups {
+    fn prepare(&mut self, frame: &CompositorFrame) -> Option<u64> {
+        use std::hash::Hasher;
+        let target = frame.text_layout.as_ref().and_then(|layout| layout.target.as_ref());
+        // Retain the immutable slice, never a bare address or a script-controlled revision.
+        if self.layout_target.as_ref() != target
+            || !self
+                .source
+                .as_ref()
+                .is_some_and(|old| Arc::ptr_eq(old, &frame.text_draws))
+        {
+            self.source = Some(Arc::clone(&frame.text_draws));
+            self.layout_target = target.cloned();
+            self.targets.clear();
+            for (i, draw) in frame.text_draws.iter().enumerate() {
+                let group = self.targets.entry(draw.target.clone()).or_default();
+                group.indices.push(i);
+                fnv_mix(&mut group.draws_hash, draw.fingerprint());
+            }
+            if let Some(id) = target {
+                self.targets.entry(id.clone()).or_default();
             }
         }
-    }
-    if let Some(layout) = layout {
-        fnv_mix(&mut hash, layout.glyphs.len() as u64);
-        fnv_mix(&mut hash, layout.origin.0 as u64);
-        fnv_mix(&mut hash, layout.origin.1 as u64);
-        for glyph in &layout.glyphs {
-            fnv_bytes(&mut hash, &glyph.bytes);
-            fnv_mix(&mut hash, u64::from(glyph.width as u16));
-            fnv_mix(&mut hash, u64::from(glyph.height as u16));
-            fnv_mix(&mut hash, u64::from(glyph.style.fg));
-            fnv_mix(&mut hash, u64::from(glyph.style.bg));
-            fnv_mix(&mut hash, u64::from(glyph.style.antialias as u8));
-            fnv_mix(&mut hash, u64::from(glyph.style.gradation));
-            fnv_mix(&mut hash, u64::from(glyph.style.bold as u8));
-            fnv_mix(&mut hash, u64::from(glyph.draw_mode));
-            fnv_mix(&mut hash, u64::from(glyph.bno));
-            fnv_mix(&mut hash, glyph.x as u64);
-            fnv_mix(&mut hash, glyph.y as u64);
-            fnv_mix(&mut hash, u64::from(glyph.full));
+        // Layout glyphs are owned Vecs. Verify the exact prefix even for the same revision,
+        // then extend the hash only for new glyphs (including style, position and codec).
+        let layout = frame.text_layout.as_ref()?;
+        if !layout.glyphs.starts_with(&self.glyphs) {
+            self.glyphs.clear();
+            self.glyph_hash = rustc_hash::FxHasher::default();
         }
-        fnv_mix(&mut hash, layout.style.size_x as u64);
-        fnv_mix(&mut hash, layout.style.size_y as u64);
-        fnv_mix(&mut hash, u64::from(layout.style.color));
-        fnv_mix(&mut hash, layout.style.draw_mode as u64);
+        let tail = &layout.glyphs[self.glyphs.len()..];
+        crate::core::text::hash_glyphs(&mut self.glyph_hash, tail);
+        self.glyphs.extend_from_slice(tail);
+        let mut hash = crate::core::text::layout_header(layout);
+        fnv_mix(&mut hash, layout.chars as u64);
+        fnv_mix(&mut hash, layout.glyphs.len() as u64);
+        fnv_mix(&mut hash, self.glyph_hash.finish());
+        Some(hash)
     }
-    hash
 }
 
 fn asset_identity_base(
     ctx: &GpuContext,
-    layers: &HashMap<&LayerId, &Layer>,
+    layers: &FxHashMap<&LayerId, &Layer>,
     textures: &mut TextureStore,
     gpu: &mut TextureCache,
     targets: &TargetSet,
@@ -2966,7 +3035,7 @@ struct CpuBaseInfo {
 
 fn content_cpu(
     ctx: &GpuContext,
-    layers: &HashMap<&LayerId, &Layer>,
+    layers: &FxHashMap<&LayerId, &Layer>,
     textures: &mut TextureStore,
     contents: &Contents,
     id: &LayerId,
@@ -3055,7 +3124,7 @@ fn text_images_for_draws(textures: &mut TextureStore, draws: &[&yu_gfx::TextDraw
 fn apply_text(
     ctx: &GpuContext,
     frame: &CompositorFrame,
-    layers: &HashMap<&LayerId, &Layer>,
+    layers: &FxHashMap<&LayerId, &Layer>,
     textures: &mut TextureStore,
     gpu: &mut TextureCache,
     pipelines: &mut PipelineCache,
@@ -3073,18 +3142,9 @@ fn apply_text(
     let mut cpu_base_us = 0u64;
     let mut cpu_info = CpuBaseInfo::default();
     let mut gpu_stats = TextGpuStats::default();
-    let mut ids: BTreeSet<LayerId> = frame.text_draws.iter().map(|d| d.target.clone()).collect();
-    if let Some(layout) = &frame.text_layout {
-        if let Some(target) = &layout.target {
-            ids.insert(target.clone());
-        }
-    }
-
-    let mut draws_by_target: HashMap<&LayerId, Vec<&yu_gfx::TextDraw>> = HashMap::new();
-    for draw in frame.text_draws.iter() {
-        draws_by_target.entry(&draw.target).or_default().push(draw);
-    }
-    for id in ids {
+    let layout_hash = text_uploads.groups.prepare(frame);
+    for (id, group) in &text_uploads.groups.targets {
+        let id = id.clone();
         let Some(layer) = layers.get(&id).copied() else {
             note_text_diag(acc, format!("text.layer_missing: {}", id.display()));
             continue;
@@ -3092,7 +3152,6 @@ fn apply_text(
         if !layer.visible {
             continue;
         }
-        let draws: &[&yu_gfx::TextDraw] = draws_by_target.get(&id).map(Vec::as_slice).unwrap_or(&[]);
         let layout = frame.text_layout.as_ref().filter(|l| l.target.as_ref() == Some(&id));
         let revision = frame.text_revisions.get(&id).copied().unwrap_or(0);
         let mut raw = match surfaces
@@ -3137,7 +3196,7 @@ fn apply_text(
             continue;
         }
         let dims = (raw.width, raw.height);
-        let signature = text_signature(&draws, layout, dims);
+        let signature = group.signature(dims, layout.and(layout_hash));
         let (cached_rev, cached_sig, cached_raw) = surfaces.text_state(&id);
         if cached_sig == signature && cached_rev == revision && cached_raw == raw.hash {
             if let Some(content) = surfaces.content(&id) {
@@ -3146,11 +3205,16 @@ fn apply_text(
             continue;
         }
 
+        let draw_refs: Vec<_> = group.indices.iter().map(|&i| &frame.text_draws[i]).collect();
+        let draws = draw_refs.as_slice();
         let base_key = surfaces.raw_identity(&id).unwrap_or(raw.hash);
 
         let has_image_glyph = draws.iter().any(|draw| draw.image.is_some());
         if let Some(gpu_text) = text_gpu.as_mut() {
-            if !has_image_glyph && layout.is_none() && raw.is_identity() && !draws.is_empty() {
+            let base_ready = gpu_text.accepts_base(
+                matches!(&layer.texture, TextureRef::Asset(key) if gpu.asset_id(key) == Some(raw.tex.id)),
+            );
+            if base_ready && !has_image_glyph && layout.is_none() && raw.is_identity() && !draws.is_empty() {
                 let mut placements: Vec<crate::core::GlyphPlacement> = Vec::new();
                 let mut collected = true;
                 let mut gpu_glyphs = 0u32;
@@ -3249,7 +3313,9 @@ fn apply_text(
                     }
                 } else {
                     if tuning.text_gpu_debug {
-                        let why = if has_image_glyph {
+                        let why = if !base_ready {
+                            "generated_base"
+                        } else if has_image_glyph {
                             "image_glyph"
                         } else if layout.is_some() {
                             "layout"
@@ -3277,15 +3343,35 @@ fn apply_text(
                 }
             }
         }
-        let cpu_started = std::time::Instant::now();
-        let cpu_base: Result<Rc<Texture>, String> = if let Some(hit) = text.cached_base(&id, base_key) {
-            Ok(hit)
-        } else if let Some(asset) = asset_identity_base(ctx, layers, textures, gpu, targets, bases, &id, &raw) {
-            text.store_base(&id, base_key, Rc::clone(&asset));
-            Ok(asset)
-        } else {
-            match content_cpu(ctx, layers, textures, contents, &id, &raw) {
-                Ok((texture, info)) => {
+        let images = text_images_for_draws(textures, draws);
+
+        let image_missing = draws.iter().any(|draw| {
+            draw.image
+                .as_ref()
+                .is_some_and(|image| !images.contains_key(&image.asset))
+        });
+        let image_draws = draws.iter().filter(|draw| draw.image.is_some()).count();
+        if image_draws > 0 {
+            log::debug!(
+                target: "yu-render",
+                "[text-image] layer={} draws={} image_draws={} assets={}",
+                id.display(),
+                draws.len(),
+                image_draws,
+                images.len()
+            );
+        }
+        // Skip even the base cache lookup on a hit or a valid append. Resolving a
+        // transformed base can otherwise force a synchronous GPU readback.
+        let resolve_base = |text: &mut TextComposer| {
+            let cpu_started = std::time::Instant::now();
+            let result = if let Some(hit) = text.cached_base(&id, base_key) {
+                Ok(hit)
+            } else if let Some(asset) = asset_identity_base(ctx, layers, textures, gpu, targets, bases, &id, &raw) {
+                text.store_base(&id, base_key, Rc::clone(&asset));
+                Ok(asset)
+            } else {
+                content_cpu(ctx, layers, textures, contents, &id, &raw).map(|(texture, info)| {
                     if info.readbacks > 0 {
                         log::debug!(
                             target: "yu-render",
@@ -3304,32 +3390,15 @@ fn apply_text(
                     cpu_info.asset_bytes = cpu_info.asset_bytes.saturating_add(info.asset_bytes);
                     let texture = Rc::new(texture);
                     text.store_base(&id, base_key, Rc::clone(&texture));
-                    Ok(texture)
-                }
-                Err(reason) => Err(reason),
-            }
+                    texture
+                })
+            };
+            cpu_base_us =
+                cpu_base_us.saturating_add(u64::try_from(cpu_started.elapsed().as_micros()).unwrap_or(u64::MAX));
+            result
         };
-        cpu_base_us = cpu_base_us.saturating_add(u64::try_from(cpu_started.elapsed().as_micros()).unwrap_or(u64::MAX));
-        let images = text_images_for_draws(textures, &draws);
-
-        let image_missing = draws.iter().any(|draw| {
-            draw.image
-                .as_ref()
-                .is_some_and(|image| !images.contains_key(&image.asset))
-        });
-        let image_draws = draws.iter().filter(|draw| draw.image.is_some()).count();
-        if image_draws > 0 {
-            log::debug!(
-                target: "yu-render",
-                "[text-image] layer={} draws={} image_draws={} assets={}",
-                id.display(),
-                draws.len(),
-                image_draws,
-                images.len()
-            );
-        }
         let composed =
-            text.compose_layer_cached_assets(&id, revision, raw.hash, dims, &draws, layout, &images, || cpu_base);
+            text.compose_layer_with_base(&id, revision, raw.hash, dims, draws, layout, &images, resolve_base);
         let (composed, stats) = match composed {
             Ok(value) => value,
             Err(reason) => {
@@ -3502,7 +3571,7 @@ fn fnv_bytes(hash: &mut u64, bytes: &[u8]) {
 fn base_token(
     frame: &CompositorFrame,
     targets: &TargetSet,
-    layers: &HashMap<&LayerId, &Layer>,
+    layers: &FxHashMap<&LayerId, &Layer>,
     id: &LayerId,
     fallback: Option<&TextureRef>,
 ) -> u64 {
@@ -3567,4 +3636,226 @@ fn base_token_of(
         Some(TextureRef::None) | None => fnv_mix(&mut hash, 5),
     }
     hash
+}
+
+#[cfg(test)]
+mod effect_tests {
+    use super::*;
+
+    #[test]
+    fn diffusion_seed_matches_msvc_stream() {
+        let mut seed = 1_u32;
+        for n in 0..=65536 {
+            assert_eq!(diffusion_seed(n), seed);
+            seed = seed.wrapping_mul(0x343fd).wrapping_add(0x269ec3);
+        }
+        for n in [1 << 25, 1 << 31, u32::MAX] {
+            let next = diffusion_seed(n).wrapping_mul(0x343fd).wrapping_add(0x269ec3);
+            assert_eq!(next, diffusion_seed(n.wrapping_add(1)));
+        }
+    }
+
+    #[cfg(feature = "backend-soft")]
+    #[test]
+    #[ignore = "requires a GPU adapter"]
+    fn transform_matches_cpu_every_pixel() {
+        use crate::soft::imagefilters::{apply_blur, apply_diffusion};
+        let ctx = GpuContext::new(&crate::wgpu::DeviceOptions {
+            backends: Some(wgpu::Backends::all()),
+            ..Default::default()
+        })
+        .expect("GPU adapter");
+        let mut surfaces = LayerSurfaces::new();
+        let mut pipelines = PipelineCache::new(&ctx).unwrap();
+        pipelines.ensure_transform_pipeline(&ctx).unwrap();
+        for (w, h) in [(17, 13), (20, 18), (1, 9), (8, 1), (1, 1)] {
+            let mut expected = Texture {
+                width: w,
+                height: h,
+                rgba: (0..w * h * 4).map(|i| (i * 73 + i / 3) as u8).collect(),
+            };
+            let base = surfaces.acquire(&ctx, w, h, "source").unwrap();
+            ctx.queue.write_texture(
+                base.texture.as_image_copy(),
+                &expected.rgba,
+                wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(w * 4),
+                    rows_per_image: Some(h),
+                },
+                base.texture.size(),
+            );
+            let pair = [
+                surfaces.acquire(&ctx, w, h, "front").unwrap(),
+                surfaces.acquire(&ctx, w, h, "back").unwrap(),
+            ];
+            let mut current = Rc::clone(&base);
+            let mut index = 0;
+            for kind in ["diffusion", "blur"] {
+                let mut encoder = ctx.device.create_command_encoder(&Default::default());
+                let mut pass = |mode, radius, params| {
+                    let bind = pipelines
+                        .create_transform_bind_group_n(&ctx, &current.view, [mode, radius, 0, 0], [0.0; 4], params)
+                        .unwrap();
+                    let dest = &pair[index];
+                    let mut render = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                        color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                            view: &dest.view,
+                            depth_slice: None,
+                            resolve_target: None,
+                            ops: wgpu::Operations::default(),
+                        })],
+                        ..Default::default()
+                    });
+                    render.set_pipeline(pipelines.transform_pipeline().unwrap());
+                    render.set_bind_group(0, &bind, &[]);
+                    render.draw(0..3, 0..1);
+                    current = Rc::clone(dest);
+                    index ^= 1;
+                };
+                if kind == "diffusion" {
+                    let mut blocks = 421;
+                    let mut seed = diffusion_seed(blocks);
+                    apply_diffusion(&mut expected, 8, &mut seed);
+                    if w > 1 && h > 1 {
+                        for it in 0..4 {
+                            let nx = (w - it) / 2;
+                            for dir in 0..2 {
+                                pass(20, 0, [dir, it, diffusion_seed(blocks), nx]);
+                                blocks += nx * (h / 2);
+                            }
+                        }
+                    }
+                    assert_eq!(seed, diffusion_seed(blocks));
+                } else {
+                    apply_blur(&mut expected, 3, false);
+                    if w > 1 {
+                        pass(10, 3, [0; 4]);
+                    }
+                    if h > 1 || w == 1 {
+                        pass(11, 3, [0; 4]);
+                    }
+                }
+                ctx.queue.submit([encoder.finish()]);
+                let actual = crate::wgpu::readback::read_texture(&ctx, &current.texture, w, h).unwrap();
+                assert_eq!(actual.rgba.len(), expected.rgba.len());
+                for (i, (a, b)) in actual
+                    .rgba
+                    .chunks_exact(4)
+                    .zip(expected.rgba.chunks_exact(4))
+                    .enumerate()
+                {
+                    assert_eq!(a, b, "{kind} {w}x{h} at pixel {i}");
+                }
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod text_group_tests {
+    use super::*;
+    use yu_format::Codec;
+    use yu_gfx::{TextDraw, TextFlagsSource, TextGlyph, TextLayoutFrame, TextStyle, Viewport};
+
+    fn frame_with_draws(id: &LayerId, count: usize) -> CompositorFrame {
+        let mut frame = CompositorFrame::new(0, Viewport::new(1024, 768));
+        frame.text_draws = (0..count)
+            .map(|i| TextDraw {
+                target: id.clone(),
+                bytes: b"draw".to_vec(),
+                codec: Codec::Cp932,
+                x: i as i64,
+                y: 0,
+                style: TextStyle::default(),
+                set: 0,
+                bno: None,
+                image: None,
+            })
+            .collect();
+        frame
+    }
+
+    #[test]
+    fn text_group_signature_tracks_arc_layout_and_dimensions() {
+        let id = LayerId::new(b"T".to_vec());
+        let mut frame = frame_with_draws(&id, 3);
+        let mut groups = TextGroups::default();
+        let signature = |groups: &mut TextGroups, frame: &CompositorFrame| {
+            let layout = groups.prepare(frame);
+            groups.targets[&id].signature((32, 16), layout)
+        };
+        let before = signature(&mut groups, &frame);
+        assert_eq!(signature(&mut groups, &frame), before);
+        assert_ne!(groups.targets[&id].signature((32, 17), None), before);
+        Arc::make_mut(&mut frame.text_draws)[0].codec = Codec::Gbk;
+        let changed = signature(&mut groups, &frame);
+        assert_ne!(changed, before);
+        let other = LayerId::new(b"U".to_vec());
+        Arc::make_mut(&mut frame.text_draws)[1].target = other.clone();
+        let split = signature(&mut groups, &frame);
+        assert_ne!(split, changed);
+        assert_eq!(groups.targets[&id].indices, [0, 2]);
+        assert_eq!(groups.targets[&other].indices, [1]);
+
+        let glyph = TextGlyph {
+            bytes: b"A".as_slice().into(),
+            codec: Codec::Cp932,
+            full: false,
+            x: 0,
+            y: 0,
+            width: 8,
+            height: 16,
+            style: Default::default(),
+            draw_mode: 0,
+            bno: 0,
+        };
+        frame.text_layout = Some(TextLayoutFrame {
+            target: Some(id.clone()),
+            origin: (0, 0),
+            style: TextStyle::default(),
+            glyphs: vec![glyph.clone()],
+            line_height: 16,
+            chars: 1,
+            flags_source: TextFlagsSource::TextFlag,
+        });
+        let single = signature(&mut groups, &frame);
+        assert_ne!(single, split);
+        frame.text_layout.as_mut().unwrap().glyphs.push(glyph);
+        let pair = signature(&mut groups, &frame);
+        assert_ne!(pair, single);
+        assert_eq!(pair, signature(&mut TextGroups::default(), &frame));
+        frame.text_layout.as_mut().unwrap().glyphs[0].x += 1;
+        let moved = signature(&mut groups, &frame);
+        assert_ne!(moved, pair);
+        assert_eq!(moved, signature(&mut TextGroups::default(), &frame));
+        frame.text_layout.as_mut().unwrap().style.rotation += 1;
+        assert_ne!(signature(&mut groups, &frame), moved);
+        frame.text_layout = None;
+        assert_eq!(signature(&mut groups, &frame), split);
+    }
+
+    #[test]
+    #[ignore = "CPU microbenchmark for repeated immutable draw lists, no GPU required"]
+    fn text_group_cost() {
+        use std::hint::black_box;
+        let id = LayerId::new(b"T".to_vec());
+        let frame = frame_with_draws(&id, 256);
+        for reuse in [false, true] {
+            let mut groups = TextGroups::default();
+            groups.prepare(&frame);
+            let start = std::time::Instant::now();
+            for _ in 0..2_000 {
+                if !reuse {
+                    groups.source = None;
+                }
+                let layout = groups.prepare(black_box(&frame));
+                black_box(groups.targets[&id].signature((1024, 768), layout));
+            }
+            eprintln!(
+                "text draw groups, 256 draws × 2000, reuse={reuse}: {:?}",
+                start.elapsed()
+            );
+        }
+    }
 }

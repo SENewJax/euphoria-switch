@@ -1000,7 +1000,15 @@ impl Vm {
         let target = letv
             .or(set_lvalue)
             .ok_or_else(|| diag::fatal(code::rt::CMD_SLOT, Boundary::Script, "VARACT missing SET/LET"))?;
-        let src = self.read_var(st, set_var, &set.indices)?;
+        // System variables can be computed. Ordinary strings can be borrowed until
+        // the output is complete, including when the destination aliases the source.
+        let system_value;
+        let src = if set_var.id < self.sys_count {
+            system_value = self.read_var(st, set_var, &set.indices)?;
+            &system_value
+        } else {
+            self.store.read_ref(set_var, &set.indices)?
+        };
         let Value::Str(bytes) = src else {
             return Err(diag::fatal(
                 code::rt::VAR_TYPE,
@@ -1017,31 +1025,31 @@ impl Vm {
             let len = num(plan.length_slot).max(0) as usize;
             out = if flag_slot(plan.copy_slot) {
                 self.varact_ops[0] = self.varact_ops[0].saturating_add(1);
-                copy_chars(&bytes, pos, len, codec)
+                copy_chars(bytes, pos, len, codec)
             } else {
                 self.varact_ops[1] = self.varact_ops[1].saturating_add(1);
-                cut_chars(&bytes, pos, len, codec)
+                cut_chars(bytes, pos, len, codec)
             };
         } else if flag_slot(plan.upper_slot) {
             self.varact_ops[2] = self.varact_ops[2].saturating_add(1);
-            out = ascii_case(&bytes, true, codec);
+            out = ascii_case(bytes, true, codec);
         } else if flag_slot(plan.upper2_slot) {
             self.varact_ops[3] = self.varact_ops[3].saturating_add(1);
-            out = fullwidth_case(&bytes, true, codec);
+            out = fullwidth_case(bytes, true, codec);
         } else if flag_slot(plan.lower_slot) {
             self.varact_ops[4] = self.varact_ops[4].saturating_add(1);
-            out = ascii_case(&bytes, false, codec);
+            out = ascii_case(bytes, false, codec);
         } else if flag_slot(plan.lower2_slot) {
             self.varact_ops[5] = self.varact_ops[5].saturating_add(1);
-            out = fullwidth_case(&bytes, false, codec);
+            out = fullwidth_case(bytes, false, codec);
         } else if flag_slot(plan.hantozen_slot) {
             self.varact_ops[6] = self.varact_ops[6].saturating_add(1);
 
-            out = crate::case_tables::hantozen_with(&bytes, codec);
+            out = crate::case_tables::hantozen_with(bytes, codec);
         } else if flag_slot(plan.zentohan_slot) {
             self.varact_ops[7] = self.varact_ops[7].saturating_add(1);
 
-            out = crate::case_tables::zentohan_with(&bytes, codec);
+            out = crate::case_tables::zentohan_with(bytes, codec);
         } else {
             return Err(diag::unimplemented(
                 code::rt::CMD_UNIMPLEMENTED,

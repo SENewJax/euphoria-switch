@@ -1335,10 +1335,11 @@ impl VariableStore {
     }
 
     pub fn read(&self, r: VarRef, indices: &[i64]) -> Result<Value, yu_log::Diag> {
+        self.read_ref(r, indices).cloned()
+    }
+
+    pub(crate) fn read_ref(&self, r: VarRef, indices: &[i64]) -> Result<&Value, yu_log::Diag> {
         let slot = self.cell(r).ok_or_else(|| {
-
-
-
             diag::fatal(
                 code::rt::VAR_UNDECLARED,
                 Boundary::Script,
@@ -1349,11 +1350,11 @@ impl VariableStore {
             )
         })?;
         if slot.is_scalar() && indices.is_empty() {
-            return Ok(slot.data[0].clone());
+            return Ok(&slot.data[0]);
         }
 
         let flat = Self::flat_offset(self.partial_index, r, &slot.dims, indices)?;
-        Ok(slot.data[flat].clone())
+        Ok(&slot.data[flat])
     }
 
     pub fn write(&mut self, r: VarRef, indices: &[i64], value: &Value) -> Result<(), yu_log::Diag> {

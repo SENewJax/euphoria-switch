@@ -146,6 +146,8 @@ pub(super) struct LoopFillPlan {
 enum Plan {
     Generic,
     Noop,
+    Word(WindowRec),
+    ReturnCode(Option<WindowRec>),
     IfEnd,
     IfBlend,
     LoopEnd,
@@ -243,40 +245,37 @@ impl Op {
     };
 }
 
-pub(super) struct CompiledScript {
-    pub(super) ops: Box<[Op]>,
-    pub(super) exprs: Box<[ExprOp]>,
-    pub(super) ints: Box<[i64]>,
-    pub(super) strs: Box<[u8]>,
-    pub(super) str_spans: Box<[(u32, u32)]>,
-    pub(super) str_parts: Box<[StrPart]>,
-    pub(super) calls: Box<[CallPlan]>,
-    pub(super) call_args: Box<[CallArg]>,
-    pub(super) cg_args: Box<[CgArg]>,
-    pub(super) varinfos: Box<[VarInfoPlan]>,
-    pub(super) loop_fills: Box<[LoopFillPlan]>,
-    pub(super) cmds: Box<[Option<Box<Cmd>>]>,
-    pub(super) failed: FxHashMap<u32, Diag>,
-}
-
-impl CompiledScript {
-    #[inline]
-    fn str_bytes(&self, span: u16) -> &[u8] {
-        let (start, len) = self.str_spans[usize::from(span)];
-        let start = start as usize;
-        &self.strs[start..start + len as usize]
+// WORD is a raw byte string and RETURNCODE uses only window metadata. Keep
+// record-delimited projects on the generic path for their length repairs.
+fn text_plan(kind: HandlerKind, mode: WindowPayloadMode, windows: &[WindowRec], pool_len: usize) -> Plan {
+    if mode != WindowPayloadMode::Exact {
+        return Plan::Generic;
+    }
+    match windows {
+        [] if kind == HandlerKind::ReturnCode => Plan::ReturnCode(None),
+        [w] if (w.offset as usize)
+            .checked_add(w.length as usize)
+            .is_some_and(|end| end <= pool_len) =>
+        {
+            match kind {
+                HandlerKind::Word => Plan::Word(*w),
+                HandlerKind::ReturnCode => Plan::ReturnCode(Some(*w)),
+                _ => Plan::Generic,
+            }
+        }
+        _ => Plan::Generic,
     }
 }
 
-#[derive(Clone, Copy)]
-pub(super) struct CgArg {
-    slot: u8,
-    comp: u8,
-    expr: CallArgExpr,
-}
+const COMPILE_BLOCK: usize = 64;
 
+// Plans hold indices into append-only pools, so building another block can
+// grow the vectors without invalidating previously compiled jumps or operands.
 #[derive(Default)]
-struct ScriptBuilder {
+pub(super) struct CompiledScript {
+    pub(super) ops: Box<[Option<Op>]>,
+    pub(super) cmds: Box<[Option<Box<Cmd>>]>,
+    pub(super) failed: FxHashMap<u32, Diag>,
     exprs: Vec<ExprOp>,
     ints: Vec<i64>,
     strs: Vec<u8>,
@@ -289,12 +288,39 @@ struct ScriptBuilder {
     loop_fills: Vec<LoopFillPlan>,
 }
 
-impl ScriptBuilder {
-    fn new() -> Self {
+#[derive(Clone, Copy)]
+pub(super) struct CgArg {
+    slot: u8,
+    comp: u8,
+    expr: CallArgExpr,
+}
+
+impl CompiledScript {
+    pub(super) fn new(count: usize) -> Self {
         Self {
+            ops: vec![None; count].into_boxed_slice(),
+            cmds: std::iter::repeat_with(|| None).take(count).collect(),
             str_spans: vec![(0, 0)],
             ..Default::default()
         }
+    }
+
+    fn fill_block(&mut self, pc: usize, mut compile: impl FnMut(usize, &mut Self) -> Op) -> Op {
+        let first = pc / COMPILE_BLOCK * COMPILE_BLOCK;
+        for at in first..self.ops.len().min(first + COMPILE_BLOCK) {
+            if self.ops[at].is_none() {
+                let op = compile(at, self);
+                self.ops[at] = Some(op);
+            }
+        }
+        self.ops[pc].expect("requested instruction was compiled")
+    }
+
+    #[inline]
+    fn str_bytes(&self, span: u16) -> &[u8] {
+        let (start, len) = self.str_spans[usize::from(span)];
+        let start = start as usize;
+        &self.strs[start..start + len as usize]
     }
 
     fn add_int(&mut self, value: i64) -> Option<ExprOp> {
@@ -406,7 +432,7 @@ impl Vm {
         }
     }
 
-    fn compile_str_expr_checked(&self, instrs: &[RawInstr], builder: &mut ScriptBuilder) -> Option<(u32, u8)> {
+    fn compile_str_expr_checked(&self, instrs: &[RawInstr], builder: &mut CompiledScript) -> Option<(u32, u8)> {
         let mark = builder.checkpoint();
         let out = self.compile_str_expr(instrs, builder);
         if out.is_none() {
@@ -415,7 +441,7 @@ impl Vm {
         out
     }
 
-    fn materialize_expr(&self, expr: ExprRef, builder: &mut ScriptBuilder) -> Option<(u32, u16)> {
+    fn materialize_expr(&self, expr: ExprRef, builder: &mut CompiledScript) -> Option<(u32, u16)> {
         let start = u32::try_from(builder.exprs.len()).ok()?;
         match expr {
             ExprRef::Const(v) => {
@@ -428,7 +454,7 @@ impl Vm {
         let len = u16::try_from(builder.exprs.len() - start as usize).ok()?;
         Some((start, len))
     }
-    fn compile_str_expr(&self, instrs: &[RawInstr], builder: &mut ScriptBuilder) -> Option<(u32, u8)> {
+    fn compile_str_expr(&self, instrs: &[RawInstr], builder: &mut CompiledScript) -> Option<(u32, u8)> {
         if instrs.is_empty() {
             return None;
         }
@@ -600,7 +626,7 @@ impl Vm {
         Some((start, len))
     }
 
-    fn compile_rpn_into(&self, instrs: &[RawInstr], builder: &mut ScriptBuilder, allow_multi: bool) -> Option<usize> {
+    fn compile_rpn_into(&self, instrs: &[RawInstr], builder: &mut CompiledScript, allow_multi: bool) -> Option<usize> {
         if instrs.is_empty() {
             return None;
         }
@@ -834,7 +860,7 @@ impl Vm {
         }
     }
 
-    fn compile_expr_instrs(&self, instrs: &[RawInstr], builder: &mut ScriptBuilder) -> Option<ExprRef> {
+    fn compile_expr_instrs(&self, instrs: &[RawInstr], builder: &mut CompiledScript) -> Option<ExprRef> {
         let mark = builder.checkpoint();
         let start = builder.exprs.len();
         if self.compile_rpn_into(instrs, builder, false).is_none() {
@@ -866,7 +892,7 @@ impl Vm {
         }
     }
 
-    fn compile_expr_payload(&self, payload: Option<&[u8]>, builder: &mut ScriptBuilder) -> Option<ExprRef> {
+    fn compile_expr_payload(&self, payload: Option<&[u8]>, builder: &mut CompiledScript) -> Option<ExprRef> {
         let instrs = self.decode_window_strict(payload)?;
         self.compile_expr_instrs(&instrs, builder)
     }
@@ -905,33 +931,19 @@ impl Vm {
         Some(ExprOp::LoadSysArr { id, dims })
     }
 
-    pub(super) fn compile_script(&self, script_id: u32) -> CompiledScript {
-        let count = self.tables.script(script_id).map_or(0, ScriptFile::group_count);
-        let mut builder = ScriptBuilder::new();
-        let mut ops = Vec::with_capacity(count);
-        if let Some(script) = self.tables.script(script_id) {
-            for pc in 0..count {
-                ops.push(self.compile_op_in(script, script_id, pc as u32, &mut builder));
-            }
-        }
-        CompiledScript {
-            ops: ops.into_boxed_slice(),
-            exprs: builder.exprs.into_boxed_slice(),
-            ints: builder.ints.into_boxed_slice(),
-            strs: builder.strs.into_boxed_slice(),
-            str_spans: builder.str_spans.into_boxed_slice(),
-            str_parts: builder.str_parts.into_boxed_slice(),
-            calls: builder.calls.into_boxed_slice(),
-            call_args: builder.call_args.into_boxed_slice(),
-            cg_args: builder.cg_args.into_boxed_slice(),
-            varinfos: builder.varinfos.into_boxed_slice(),
-            loop_fills: builder.loop_fills.into_boxed_slice(),
-            cmds: std::iter::repeat_with(|| None).take(count).collect(),
-            failed: FxHashMap::default(),
-        }
+    #[cold]
+    pub(super) fn compile_block(&mut self, script_id: u32, pc: u32) -> Op {
+        let index = script_id as usize;
+        let script = self.tables.script(script_id).expect("script loaded before op lookup");
+        let mut compiled = self.compiled[index].take().expect("script slots allocated");
+        let op = compiled.fill_block(pc as usize, |at, builder| {
+            self.compile_op_in(script, script_id, at as u32, builder)
+        });
+        self.compiled[index] = Some(compiled);
+        op
     }
 
-    fn compile_op_in(&self, script: &ScriptFile, script_id: u32, pc: u32, builder: &mut ScriptBuilder) -> Op {
+    fn compile_op_in(&self, script: &ScriptFile, script_id: u32, pc: u32, builder: &mut CompiledScript) -> Op {
         let mut op = Op::GENERIC;
         let Some(group) = script.group(pc as usize) else {
             return op;
@@ -951,6 +963,9 @@ impl Vm {
         let payload = |w: &WindowRec| -> Option<&[u8]> { script.window_payload(w) };
         op.plan = match kind {
             HandlerKind::Noop => Plan::Noop,
+            HandlerKind::Word | HandlerKind::ReturnCode => {
+                text_plan(kind, self.semantics.window_payload, windows, script.pool().len())
+            }
             HandlerKind::Ifend => Plan::IfEnd,
             HandlerKind::Ifblend => Plan::IfBlend,
             HandlerKind::Loopend => Plan::LoopEnd,
@@ -1081,7 +1096,7 @@ impl Vm {
         pc: u32,
         end_pc: u32,
         limit: ExprRef,
-        builder: &mut ScriptBuilder,
+        builder: &mut CompiledScript,
     ) -> Option<Plan> {
         if end_pc != pc.checked_add(2)? {
             return None;
@@ -1218,7 +1233,7 @@ impl Vm {
         opcode: u8,
         windows: &[WindowRec],
         script: &ScriptFile,
-        builder: &mut ScriptBuilder,
+        builder: &mut CompiledScript,
     ) -> Option<Plan> {
         let decl = self.tables.boot.yscm.command(opcode)?;
         let mark = builder.checkpoint();
@@ -1296,7 +1311,7 @@ impl Vm {
         lhs_payload: Option<&[u8]>,
         compound_op: u8,
         rhs_payload: Option<&[u8]>,
-        builder: &mut ScriptBuilder,
+        builder: &mut CompiledScript,
     ) -> Option<Plan> {
         if compound_op > 8 {
             return None;
@@ -1385,7 +1400,7 @@ impl Vm {
         opcode: u8,
         windows: &[WindowRec],
         script: &ScriptFile,
-        builder: &mut ScriptBuilder,
+        builder: &mut CompiledScript,
     ) -> Option<Plan> {
         let ty = match self.tables.boot.yscm.command(opcode).map(|decl| decl.name.as_str()) {
             Some("INT" | "S_INT") => ElemType::Int,
@@ -1459,7 +1474,7 @@ impl Vm {
         opcode: u8,
         w: &WindowRec,
         script: &ScriptFile,
-        builder: &mut ScriptBuilder,
+        builder: &mut CompiledScript,
     ) -> Option<CallArg> {
         let (n, ty) = self.param_plan(opcode, w.kind);
         if !(1..=16).contains(&n) {
@@ -1493,7 +1508,7 @@ impl Vm {
         opcode: u8,
         windows: &[WindowRec],
         script: &ScriptFile,
-        builder: &mut ScriptBuilder,
+        builder: &mut CompiledScript,
     ) -> Option<Plan> {
         let w0 = self.decode_window_strict(script.window_payload(&windows[0]))?;
         let name = self.decode_str_literal(&w0)?;
@@ -1537,7 +1552,7 @@ impl Vm {
         opcode: u8,
         windows: &[WindowRec],
         script: &ScriptFile,
-        builder: &mut ScriptBuilder,
+        builder: &mut CompiledScript,
     ) -> Option<Plan> {
         let mark = builder.checkpoint();
         let rets_start = builder.call_args.len();
@@ -1572,7 +1587,7 @@ impl Vm {
         opcode: u8,
         windows: &[WindowRec],
         script: &ScriptFile,
-        builder: &mut ScriptBuilder,
+        builder: &mut CompiledScript,
     ) -> Option<Plan> {
         let decl = self.tables.boot.yscm.command(opcode)?;
         let sjis_inert = self.semantics.varinfo_sjis == SjisCodeMode::Inert;
@@ -2107,6 +2122,29 @@ impl Vm {
         match op.plan {
             Plan::Generic => Ok(None),
             Plan::Noop => Ok(Some(StepOutcome::Continue)),
+            Plan::Word(rec) => {
+                if self.other.is_some() {
+                    return Ok(None);
+                }
+                let Some(bytes) = self
+                    .tables
+                    .script(script_id)
+                    .and_then(|script| script.window_payload(&rec))
+                else {
+                    return Ok(None);
+                };
+                let payload = Self::word_bytes(self.translation.as_mut(), script_id, pc, bytes);
+                // Overflow diagnostics must refer to this instruction even in a burst.
+                self.cur_script = script_id;
+                self.cur_pc = pc;
+                self.output_word(script_id, payload).map(Some)
+            }
+            Plan::ReturnCode(rec) => {
+                if self.other.is_some() {
+                    return Ok(None);
+                }
+                self.apply_returncode(st, rec).map(Some)
+            }
             Plan::IfEnd => {
                 if st.if_stack.pop().is_none() {
                     return Err(diag::fatal(
@@ -2785,6 +2823,65 @@ mod tests {
     use super::*;
 
     #[test]
+    fn lazy_blocks_keep_absolute_pcs_and_pool_indices_across_jumps() {
+        let count = 2 * COMPILE_BLOCK + 1;
+        let mut table = CompiledScript::new(count);
+        let compile = |pc: usize, table: &mut CompiledScript| Op {
+            opcode: 7,
+            plan: Plan::DeclareStrLit {
+                var: VarRef::new(VarSpace::Dollar, 4),
+                span: table.add_str(pc.to_string().as_bytes()).unwrap(),
+            },
+        };
+        let last = table.fill_block(count - 1, compile);
+        assert_eq!(table.ops.iter().flatten().count(), 1);
+        table.fill_block(COMPILE_BLOCK - 1, compile);
+        assert_eq!(table.ops.iter().flatten().count(), COMPILE_BLOCK + 1);
+        assert!(table.ops[COMPILE_BLOCK].is_none());
+        table.fill_block(0, |_, _| panic!("recompiled an existing block"));
+        table.fill_block(COMPILE_BLOCK, compile);
+        assert_eq!(table.ops.iter().flatten().count(), count);
+        assert_eq!(table.str_spans.len(), count + 1);
+        let Plan::DeclareStrLit { span, .. } = last.plan else {
+            panic!("wrong plan");
+        };
+        assert_eq!(table.str_bytes(span), (count - 1).to_string().as_bytes());
+    }
+
+    #[test]
+    fn fast_text_preserves_metadata_and_rejects_nonstandard_windows() {
+        use HandlerKind::{ReturnCode, Word};
+        use WindowPayloadMode::{Exact, RecordDelimited};
+        let win = WindowRec {
+            kind: 0x23,
+            flag: 0x45,
+            slot: 0x6789,
+            offset: 2,
+            length: 5,
+        };
+        assert!(matches!(text_plan(Word, Exact, &[win], 7), Plan::Word(w) if w == win));
+        assert!(matches!(text_plan(ReturnCode, Exact, &[win], 7), Plan::ReturnCode(Some(w)) if w == win));
+        assert!(matches!(text_plan(ReturnCode, Exact, &[], 0), Plan::ReturnCode(None)));
+        assert!(matches!(text_plan(Word, Exact, &[], 0), Plan::Generic));
+        for kind in [Word, ReturnCode] {
+            assert!(matches!(text_plan(kind, Exact, &[win, win], 7), Plan::Generic));
+            assert!(matches!(text_plan(kind, Exact, &[win], 6), Plan::Generic));
+            assert!(matches!(text_plan(kind, RecordDelimited, &[win], 7), Plan::Generic));
+        }
+    }
+
+    #[test]
+    fn word_uses_runtime_translation_and_original_bytes_on_miss() {
+        let mut table = crate::translation::TranslationTable::default();
+        let raw = b"\x81\x40";
+        table.insert_word(42, 3, b"translated".to_vec());
+        assert_eq!(Vm::word_bytes(Some(&mut table), 42, 3, raw), b"translated");
+        assert_eq!(Vm::word_bytes(Some(&mut table), 42, 4, raw), raw);
+        assert_eq!(Vm::word_bytes(None, 42, 3, raw), raw);
+        assert_eq!((table.stats().word_hits, table.stats().word_misses), (1, 1));
+    }
+
+    #[test]
     fn push_i64_decimal_matches_std() {
         for &v in &[0i64, 1, -1, 42, -9999, i64::MAX, i64::MIN] {
             let mut buf = Vec::new();
@@ -2817,5 +2914,6 @@ mod tests {
         assert!(std::mem::size_of::<ExprOp>() <= 8);
         assert!(std::mem::size_of::<ExprRef>() <= 8);
         assert!(std::mem::size_of::<Op>() <= 24);
+        assert_eq!(std::mem::size_of::<Option<Op>>(), std::mem::size_of::<Op>());
     }
 }

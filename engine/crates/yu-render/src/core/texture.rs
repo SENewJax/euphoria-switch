@@ -1,3 +1,8 @@
+use std::cell::RefCell;
+use std::rc::{Rc, Weak};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{mpsc, Arc};
+
 use rustc_hash::{FxHashMap, FxHashSet};
 
 use yu_gfx::{ImageFormat, TextureRef};
@@ -76,6 +81,17 @@ const MAX_FAILED_CACHE_ENTRIES: usize = 4096;
 
 type CacheKey = std::rc::Rc<[u8]>;
 
+/// A sampler can inspect the renderer's decoded assets without pinning them
+/// in either cache. Movie frames and runtime RGBA overlays are never published.
+#[derive(Clone, Default)]
+pub struct TextureSamples(Rc<RefCell<FxHashMap<CacheKey, Weak<Texture>>>>);
+
+impl TextureSamples {
+    pub fn get(&self, key: &[u8]) -> Option<Rc<Texture>> {
+        self.0.borrow().get(key)?.upgrade()
+    }
+}
+
 struct Cached {
     resolved: Option<CacheKey>,
 
@@ -95,6 +111,7 @@ struct PrefetchJob {
     key: Vec<u8>,
     resolved: Vec<u8>,
     lookup: LookupKey,
+    claimed: Arc<AtomicBool>,
 }
 
 enum PrefetchOutcome {
@@ -106,6 +123,7 @@ struct PrefetchDone {
     key: Vec<u8>,
     resolved: Vec<u8>,
     outcome: PrefetchOutcome,
+    claimed: Arc<AtomicBool>,
 }
 
 struct Prefetched {
@@ -115,15 +133,18 @@ struct Prefetched {
 }
 
 struct PrefetchWorker {
-    jobs: Option<std::sync::mpsc::Sender<PrefetchJob>>,
+    jobs: Option<std::sync::mpsc::SyncSender<PrefetchJob>>,
     done: std::sync::mpsc::Receiver<PrefetchDone>,
     handle: Option<std::thread::JoinHandle<()>>,
 
-    pending: FxHashSet<Vec<u8>>,
+    pending: FxHashMap<Vec<u8>, Arc<AtomicBool>>,
 }
 
 impl Drop for PrefetchWorker {
     fn drop(&mut self) {
+        for claimed in self.pending.values() {
+            claimed.store(true, Ordering::Relaxed);
+        }
         self.jobs.take();
         if let Some(handle) = self.handle.take() {
             let _ = handle.join();
@@ -133,11 +154,115 @@ impl Drop for PrefetchWorker {
 
 const PREFETCH_MAX_PENDING: usize = 32;
 
+type PreloadJob = (Vec<u8>, Vec<u8>, LookupKey);
+type PreloadOutcome = Result<(usize, Result<Texture, String>), Diag>;
+
+fn decode_preload(source: &dyn DataSource, lookup: &LookupKey, tuning: RenderTuning) -> PreloadOutcome {
+    let bytes = source.open(lookup)?;
+    let result = std::panic::catch_unwind(|| decode_asset(&bytes, tuning))
+        .unwrap_or_else(|_| Err("PNG decode thread panicked".to_string()));
+    Ok((bytes.len(), result))
+}
+
+struct PreloadBatch {
+    jobs: Vec<PreloadJob>,
+    next: AtomicUsize,
+}
+
+type PreloadRequest = (Arc<PreloadBatch>, mpsc::Sender<(usize, PreloadOutcome)>);
+
+struct PreloadPool {
+    limit: usize,
+    workers: Vec<(mpsc::SyncSender<PreloadRequest>, std::thread::JoinHandle<()>)>,
+}
+
+impl PreloadPool {
+    fn new() -> Self {
+        let limit = std::thread::available_parallelism()
+            .map(|n| n.get().saturating_sub(1))
+            .unwrap_or(3)
+            .clamp(1, 4);
+        Self {
+            limit,
+            workers: Vec::new(),
+        }
+    }
+
+    fn decode(
+        &mut self,
+        source: &Arc<dyn DataSource>,
+        tuning: RenderTuning,
+        batch: &Arc<PreloadBatch>,
+    ) -> Vec<Option<PreloadOutcome>> {
+        let count = batch.jobs.len().min(self.limit);
+        while self.workers.len() < count {
+            let (tx, rx) = mpsc::sync_channel::<PreloadRequest>(1);
+            let source = Arc::clone(source);
+            let worker = std::thread::Builder::new()
+                .name(format!("yu-asset-load-{}", self.workers.len()))
+                .spawn(move || {
+                    while let Ok((batch, done)) = rx.recv() {
+                        loop {
+                            let index = batch.next.fetch_add(1, Ordering::Relaxed);
+                            let Some((_, _, lookup)) = batch.jobs.get(index) else {
+                                break;
+                            };
+                            let outcome = decode_preload(source.as_ref(), lookup, tuning);
+                            if done.send((index, outcome)).is_err() {
+                                break;
+                            }
+                        }
+                    }
+                });
+            match worker {
+                Ok(handle) => self.workers.push((tx, handle)),
+                Err(err) => {
+                    self.limit = self.workers.len();
+                    log::warn!(target: "yu-render", "[asset] reducing preload pool to {} workers: {err}", self.limit);
+                    break;
+                }
+            }
+        }
+        // One reply channel per batch. Losing a worker closes its sender, so
+        // a missing result never strands the caller waiting for a fixed count.
+        let (done, results) = mpsc::channel();
+        let mut submitted = false;
+        for (tx, _) in self.workers.iter().take(count) {
+            submitted |= tx.send((Arc::clone(batch), done.clone())).is_ok();
+        }
+        drop(done);
+        if !submitted {
+            self.workers.clear();
+            return batch
+                .jobs
+                .iter()
+                .map(|(_, _, lookup)| Some(decode_preload(source.as_ref(), lookup, tuning)))
+                .collect();
+        }
+        let mut ordered: Vec<_> = (0..batch.jobs.len()).map(|_| None).collect();
+        for (index, outcome) in results {
+            ordered[index] = Some(outcome);
+        }
+        self.workers.retain(|(_, worker)| !worker.is_finished());
+        ordered
+    }
+}
+
+impl Drop for PreloadPool {
+    fn drop(&mut self) {
+        for (tx, handle) in self.workers.drain(..) {
+            drop(tx);
+            let _ = handle.join();
+        }
+    }
+}
+
 pub struct TextureStore {
     source: std::sync::Arc<dyn DataSource>,
     codec: Codec,
     probe_order: Vec<ImageFormat>,
     cache: FxHashMap<CacheKey, Entry>,
+    samples: TextureSamples,
 
     issues: FxHashMap<(Vec<u8>, std::borrow::Cow<'static, str>), std::rc::Rc<AssetIssue>>,
     solid: Texture,
@@ -173,6 +298,7 @@ pub struct TextureStore {
     movies: FxHashMap<Vec<u8>, MovieSlot>,
 
     prefetch: Option<PrefetchWorker>,
+    preload_pool: Option<PreloadPool>,
 
     tuning: RenderTuning,
 
@@ -240,6 +366,7 @@ impl TextureStore {
             codec,
             probe_order,
             cache: FxHashMap::default(),
+            samples: TextureSamples::default(),
             issues: FxHashMap::default(),
             solid: Texture::solid_black_1x1(),
             decoded: 0,
@@ -259,6 +386,7 @@ impl TextureStore {
             movie_keeper: FxHashMap::default(),
             movies: FxHashMap::default(),
             prefetch,
+            preload_pool: None,
             tuning,
             prefetch_pool: FxHashMap::default(),
             prefetch_bytes: 0,
@@ -274,12 +402,15 @@ impl TextureStore {
         source: std::sync::Arc<dyn DataSource>,
         tuning: RenderTuning,
     ) -> std::io::Result<PrefetchWorker> {
-        let (job_tx, job_rx) = std::sync::mpsc::channel::<PrefetchJob>();
+        let (job_tx, job_rx) = std::sync::mpsc::sync_channel::<PrefetchJob>(PREFETCH_MAX_PENDING);
         let (done_tx, done_rx) = std::sync::mpsc::channel::<PrefetchDone>();
         let handle = std::thread::Builder::new()
             .name("yu-asset-prefetch".to_string())
             .spawn(move || {
                 while let Ok(job) = job_rx.recv() {
+                    if job.claimed.swap(true, Ordering::Relaxed) {
+                        continue; // A foreground request already took this queued job.
+                    }
                     let outcome = match source.open(&job.lookup) {
                         Ok(bytes) => {
                             let result = std::panic::catch_unwind(|| decode_asset(&bytes, tuning))
@@ -293,6 +424,7 @@ impl TextureStore {
                             key: job.key,
                             resolved: job.resolved,
                             outcome,
+                            claimed: job.claimed,
                         })
                         .is_err()
                     {
@@ -304,7 +436,7 @@ impl TextureStore {
             jobs: Some(job_tx),
             done: done_rx,
             handle: Some(handle),
-            pending: FxHashSet::default(),
+            pending: FxHashMap::default(),
         })
     }
 
@@ -327,6 +459,9 @@ impl TextureStore {
             }
         } else {
             self.prefetch = None;
+            for key in self.prefetch_pool.keys() {
+                self.samples.0.borrow_mut().remove(key.as_slice());
+            }
             self.prefetch_pool.clear();
             self.prefetch_bytes = 0;
         }
@@ -361,7 +496,7 @@ impl TextureStore {
             let Some(worker) = self.prefetch.as_ref() else {
                 break;
             };
-            if worker.pending.contains(key) {
+            if worker.pending.contains_key(key) {
                 continue;
             }
             if worker.pending.len() >= PREFETCH_MAX_PENDING {
@@ -374,35 +509,81 @@ impl TextureStore {
             let Some(worker) = self.prefetch.as_mut() else {
                 break;
             };
+            let claimed = Arc::new(AtomicBool::new(false));
             let sent = worker.jobs.as_ref().is_some_and(|jobs| {
-                jobs.send(PrefetchJob {
+                jobs.try_send(PrefetchJob {
                     key: key.clone(),
                     resolved,
                     lookup,
+                    claimed: Arc::clone(&claimed),
                 })
                 .is_ok()
             });
             if sent {
-                worker.pending.insert(key.clone());
+                worker.pending.insert(key.clone(), claimed);
                 queued += 1;
+            } else {
+                // Foreground claims can leave cancelled tickets in the channel.
+                // Stop probing paths until the worker has drained those tickets.
+                break;
             }
         }
         queued
     }
 
     fn drain_prefetch(&mut self) {
-        if self.prefetch.is_none() {
-            return;
+        self.collect_prefetch(None);
+    }
+
+    // Take back queued work instead of waiting behind unrelated requests. Only
+    // a job already running (or finished) can win the claim against the caller.
+    fn already_decoding(&mut self, key: &[u8]) -> bool {
+        let Some(worker) = self.prefetch.as_mut() else {
+            return false;
+        };
+        let Some(claimed) = worker.pending.get(key) else {
+            return false;
+        };
+        if claimed.swap(true, Ordering::Relaxed) {
+            return true;
         }
-        let mut done = Vec::new();
-        if let Some(worker) = self.prefetch.as_mut() {
-            while let Ok(result) = worker.done.try_recv() {
-                worker.pending.remove(&result.key);
-                done.push(result);
+        worker.pending.remove(key);
+        false
+    }
+
+    fn collect_prefetch(&mut self, wanted: Option<&[u8]>) {
+        while let Some(worker) = self.prefetch.as_mut() {
+            let result = if wanted.is_some_and(|key| worker.pending.contains_key(key)) {
+                match worker.done.recv() {
+                    Ok(done) => done,
+                    Err(_) => {
+                        worker.pending.clear();
+                        break;
+                    }
+                }
+            } else {
+                match worker.done.try_recv() {
+                    Ok(done) => done,
+                    Err(std::sync::mpsc::TryRecvError::Empty) => break,
+                    Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                        worker.pending.clear();
+                        break;
+                    }
+                }
+            };
+            // A runtime overwrite may have invalidated even a running job.
+            // Its completion must not remove a new request for the same key.
+            let current = worker.pending.get(&result.key);
+            if !current.is_some_and(|p| Arc::ptr_eq(p, &result.claimed)) {
+                self.prefetch_dropped += 1;
+                continue;
             }
-        }
-        for result in done {
+            worker.pending.remove(&result.key);
             match result.outcome {
+                PrefetchOutcome::Decoded(Ok(texture)) if wanted == Some(result.key.as_slice()) => {
+                    self.accept_prefetch(&result.key, &result.resolved, Rc::new(texture));
+                    break;
+                }
                 PrefetchOutcome::Decoded(Ok(texture)) => {
                     if self.cache.contains_key(result.key.as_slice()) {
                         self.prefetch_dropped += 1;
@@ -415,10 +596,16 @@ impl TextureStore {
                     }
                     self.prefetch_clock = self.prefetch_clock.wrapping_add(1);
                     let entry = Prefetched {
-                        tex: std::rc::Rc::new(texture),
+                        tex: Rc::new(texture),
                         resolved: result.resolved,
                         used: self.prefetch_clock,
                     };
+                    if Rc::strong_count(&self.samples.0) > 1 {
+                        self.samples
+                            .0
+                            .borrow_mut()
+                            .insert(Rc::from(result.key.as_slice()), Rc::downgrade(&entry.tex));
+                    }
                     if let Some(old) = self.prefetch_pool.insert(result.key, entry) {
                         self.prefetch_bytes = self.prefetch_bytes.saturating_sub(old.tex.rgba.len());
                     }
@@ -443,6 +630,7 @@ impl TextureStore {
                 break;
             };
             if let Some(entry) = self.prefetch_pool.remove(&key) {
+                self.samples.0.borrow_mut().remove(key.as_slice());
                 self.prefetch_bytes = self.prefetch_bytes.saturating_sub(entry.tex.rgba.len());
                 self.prefetch_dropped += 1;
             }
@@ -454,17 +642,20 @@ impl TextureStore {
             return false;
         };
         self.prefetch_bytes = self.prefetch_bytes.saturating_sub(entry.tex.rgba.len());
+        self.accept_prefetch(key, &entry.resolved, entry.tex);
+        true
+    }
+
+    fn accept_prefetch(&mut self, key: &[u8], resolved: &[u8], texture: Rc<Texture>) {
         self.decoded += 1;
         self.prefetch_hits += 1;
-        let resolved: CacheKey = std::rc::Rc::from(entry.resolved.as_slice());
-        self.insert_cached(
-            std::rc::Rc::from(key),
+        self.insert_asset(
+            Rc::from(key),
             Cached {
-                resolved: Some(resolved),
-                result: Ok(entry.tex),
+                resolved: Some(Rc::from(resolved)),
+                result: Ok(texture),
             },
         );
-        true
     }
 
     pub fn set_name_fallback(&mut self, enabled: bool) {
@@ -494,6 +685,24 @@ impl TextureStore {
 
     pub fn take_evicted_keys(&mut self) -> Vec<Vec<u8>> {
         std::mem::take(&mut self.evicted_keys)
+    }
+
+    pub fn with_samples(mut self, samples: TextureSamples) -> Self {
+        self.samples = samples;
+        self
+    }
+
+    pub fn samples(&self) -> TextureSamples {
+        self.samples.clone()
+    }
+
+    fn insert_asset(&mut self, key: CacheKey, cached: Cached) {
+        if Rc::strong_count(&self.samples.0) > 1 {
+            if let Ok(tex) = &cached.result {
+                self.samples.0.borrow_mut().insert(Rc::clone(&key), Rc::downgrade(tex));
+            }
+        }
+        self.insert_cached(key, cached);
     }
 
     fn insert_cached(&mut self, key: CacheKey, cached: Cached) {
@@ -584,6 +793,7 @@ impl TextureStore {
             };
             self.fresh.remove(&key);
             if let Some(entry) = self.cache.remove(&key) {
+                self.samples.0.borrow_mut().remove(&key);
                 self.resident_bytes = self.resident_bytes.saturating_sub(entry.bytes);
                 if entry.bytes == 0 {
                     self.failed_entries = self.failed_entries.saturating_sub(1);
@@ -687,10 +897,12 @@ impl TextureStore {
 
     fn ensure(&mut self, key: &[u8]) -> Result<(), Diag> {
         if !self.cache.contains_key(key) {
-            self.drain_prefetch();
-            if !self.promote_prefetch(key) {
+            if self.already_decoding(key) {
+                self.collect_prefetch(Some(key));
+            }
+            if !self.cache.contains_key(key) && !self.promote_prefetch(key) {
                 let cached = self.load(key);
-                self.insert_cached(std::rc::Rc::from(key), cached);
+                self.insert_asset(Rc::from(key), cached);
             }
         }
         Ok(())
@@ -762,6 +974,13 @@ impl TextureStore {
 
     pub fn insert_rgba(&mut self, key: &[u8], width: u32, height: u32, rgba: Vec<u8>) -> Option<Vec<u8>> {
         debug_assert_eq!(rgba.len(), width as usize * height as usize * 4);
+        self.samples.0.borrow_mut().remove(key);
+        if let Some(claimed) = self.prefetch.as_mut().and_then(|w| w.pending.remove(key)) {
+            claimed.store(true, Ordering::Relaxed);
+        }
+        if let Some(entry) = self.prefetch_pool.remove(key) {
+            self.prefetch_bytes = self.prefetch_bytes.saturating_sub(entry.tex.rgba.len());
+        }
         let spare = self.take_rgba_vec(key);
         let texture = std::rc::Rc::new(Texture { width, height, rgba });
 
@@ -1224,15 +1443,28 @@ impl TextureStore {
 
     pub fn preload_parallel(&mut self, keys: &[Vec<u8>]) {
         self.drain_prefetch();
+        let mut active = Vec::new();
         for key in keys {
-            if !self.cache.contains_key(key.as_slice()) {
-                self.promote_prefetch(key);
+            if !self.cache.contains_key(key.as_slice()) && !self.promote_prefetch(key) && self.already_decoding(key) {
+                active.push(key.as_slice());
             }
         }
-        let mut jobs: Vec<(Vec<u8>, Vec<u8>, LookupKey)> = Vec::new();
+        self.preload_missing(keys);
+        // Overlap the in-flight decode with all foreground jobs. On worker
+        // failure ensure() still uses the normal synchronous error path.
+        for key in active {
+            let _ = self.ensure(key);
+        }
+    }
+
+    fn preload_missing(&mut self, keys: &[Vec<u8>]) {
+        let mut jobs: Vec<PreloadJob> = Vec::new();
         let mut seen = FxHashSet::default();
         for key in keys {
-            if self.cache.contains_key(key.as_slice()) || !seen.insert(key.as_slice()) {
+            if self.cache.contains_key(key.as_slice())
+                || self.prefetch.as_ref().is_some_and(|w| w.pending.contains_key(key))
+                || !seen.insert(key.as_slice())
+            {
                 continue;
             }
             match self.resolve_lookup(key) {
@@ -1249,139 +1481,59 @@ impl TextureStore {
         }
         let started = std::time::Instant::now();
         let tuning = self.tuning;
-        let source = std::sync::Arc::clone(&self.source);
-
+        let total = jobs.len();
+        let mut read_bytes = 0usize;
         if jobs.len() == 1 {
-            let (_, candidate, lookup) = &jobs[0];
-            let outcome = match source.open(lookup) {
-                Ok(bytes) => {
-                    let result = std::panic::catch_unwind(|| decode_asset(&bytes, tuning))
-                        .unwrap_or_else(|_| Err("PNG decode thread panicked".to_string()));
-                    Ok((bytes.len(), result))
-                }
-                Err(diag) => Err(diag),
-            };
-            let elapsed_us = u64::try_from(started.elapsed().as_micros()).unwrap_or(u64::MAX);
-            self.decode_us = self.decode_us.saturating_add(elapsed_us);
-            match outcome {
-                Ok((read_bytes, result)) => {
-                    if tuning.asset_timing {
-                        log::warn!(
-                            target: "yu-render",
-                            "[asset] preload keys=1 total={}us bytes={}",
-                            elapsed_us,
-                            read_bytes
-                        );
-                    }
-                    self.store_preload_result(0, result, &jobs);
-                }
-                Err(diag) => {
-                    let key = &jobs[0].0;
-                    self.insert_cached(
-                        std::rc::Rc::from(key.as_slice()),
-                        Cached {
-                            resolved: Some(std::rc::Rc::from(candidate.as_slice())),
-                            result: Err(Diag::recoverable(code::MISSING, Boundary::Data)
-                                .at_data(candidate.clone(), 0)
-                                .with_detail(format!(
-                                    "hit {} but reading failed: {}",
-                                    display_bytes(candidate),
-                                    diag.detail
-                                ))),
-                        },
-                    );
-                }
+            let result = decode_preload(self.source.as_ref(), &jobs[0].2, tuning);
+            read_bytes = self.apply_preload(&jobs[0], result);
+        } else {
+            let batch = Arc::new(PreloadBatch {
+                jobs,
+                next: AtomicUsize::new(0),
+            });
+            let pool = self.preload_pool.get_or_insert_with(PreloadPool::new);
+            let decoded = pool.decode(&self.source, tuning, &batch);
+            for (job, outcome) in batch.jobs.iter().zip(decoded) {
+                let Some(outcome) = outcome else {
+                    log::error!(target: "yu-render", "[asset] preload worker lost, falling back to lazy decode");
+                    continue;
+                };
+                read_bytes = read_bytes.saturating_add(self.apply_preload(job, outcome));
             }
-            return;
         }
-
-        let workers = std::thread::available_parallelism()
-            .map(|n| n.get().saturating_sub(1))
-            .unwrap_or(3)
-            .clamp(1, 4)
-            .min(jobs.len());
-        let chunk = jobs.len().div_ceil(workers);
-        let decoded: Vec<(usize, Result<(usize, Result<Texture, String>), Diag>)> = std::thread::scope(|scope| {
-            let mut handles = Vec::new();
-            for (base, part) in jobs.chunks(chunk).enumerate() {
-                let source = std::sync::Arc::clone(&source);
-                handles.push(scope.spawn(move || {
-                    part.iter()
-                        .enumerate()
-                        .map(|(offset, (_, _, lookup))| {
-                            let outcome = match source.open(lookup) {
-                                Ok(bytes) => {
-                                    let len = bytes.len();
-                                    let result = std::panic::catch_unwind(|| decode_asset(&bytes, tuning))
-                                        .unwrap_or_else(|_| Err("PNG decode thread panicked".to_string()));
-                                    Ok((len, result))
-                                }
-                                Err(diag) => Err(diag),
-                            };
-                            (base * chunk + offset, outcome)
-                        })
-                        .collect::<Vec<_>>()
-                }));
-            }
-            handles
-                .into_iter()
-                .flat_map(|handle| match handle.join() {
-                    Ok(rows) => rows,
-                    Err(_) => {
-                        log::error!(
-                            target: "yu-render",
-                            "[asset] preload worker panic; affected assets fall back to lazy decode"
-                        );
-                        Vec::new()
-                    }
-                })
-                .collect()
-        });
         let elapsed_us = u64::try_from(started.elapsed().as_micros()).unwrap_or(u64::MAX);
         self.decode_us = self.decode_us.saturating_add(elapsed_us);
-        let mut read_bytes = 0usize;
-        for (index, outcome) in decoded {
-            match outcome {
-                Ok((bytes, result)) => {
-                    read_bytes = read_bytes.saturating_add(bytes);
-                    self.store_preload_result(index, result, &jobs);
-                }
-                Err(diag) => {
-                    let (key, candidate, _) = &jobs[index];
-                    self.insert_cached(
-                        std::rc::Rc::from(key.as_slice()),
-                        Cached {
-                            resolved: Some(std::rc::Rc::from(candidate.as_slice())),
-                            result: Err(Diag::recoverable(code::MISSING, Boundary::Data)
-                                .at_data(candidate.clone(), 0)
-                                .with_detail(format!(
-                                    "hit {} but reading failed: {}",
-                                    display_bytes(candidate),
-                                    diag.detail
-                                ))),
-                        },
-                    );
-                }
-            }
-        }
         if tuning.asset_timing {
             log::warn!(
                 target: "yu-render",
                 "[asset] preload keys={} total={}us bytes={}",
-                jobs.len(),
+                total,
                 elapsed_us,
                 read_bytes
             );
         }
     }
 
-    fn store_preload_result(
-        &mut self,
-        index: usize,
-        result: Result<Texture, String>,
-        jobs: &[(Vec<u8>, Vec<u8>, LookupKey)],
-    ) {
-        let (key, candidate, _) = &jobs[index];
+    fn apply_preload(&mut self, (key, candidate, _): &PreloadJob, outcome: PreloadOutcome) -> usize {
+        let (bytes, result) = match outcome {
+            Ok(decoded) => decoded,
+            Err(diag) => {
+                self.insert_cached(
+                    Rc::from(key.as_slice()),
+                    Cached {
+                        resolved: Some(Rc::from(candidate.as_slice())),
+                        result: Err(Diag::recoverable(code::MISSING, Boundary::Data)
+                            .at_data(candidate.clone(), 0)
+                            .with_detail(format!(
+                                "hit {} but reading failed: {}",
+                                display_bytes(candidate),
+                                diag.detail
+                            ))),
+                    },
+                );
+                return 0;
+            }
+        };
         let cached = match result {
             Ok(texture) => {
                 self.decoded += 1;
@@ -1398,7 +1550,8 @@ impl TextureStore {
                     .with_detail(format!("hit {} but decoding failed: {err}", display_bytes(candidate)))),
             },
         };
-        self.insert_cached(std::rc::Rc::from(key.as_slice()), cached);
+        self.insert_asset(Rc::from(key.as_slice()), cached);
+        bytes
     }
 
     fn candidates(&self, key: &[u8]) -> Vec<(Vec<u8>, Option<ImageFormat>)> {
@@ -1922,6 +2075,127 @@ mod tests {
     }
 
     #[test]
+    fn foreground_takes_queued_work_and_reuses_running_decode() {
+        use std::sync::{atomic::AtomicUsize, mpsc, Mutex};
+        use std::time::Duration;
+
+        // The first worker cannot finish until the foreground reads the second
+        // request. Waiting for everything in FIFO order would time out.
+        struct Gated {
+            started: mpsc::Sender<()>,
+            release: mpsc::Sender<()>,
+            wait: Mutex<mpsc::Receiver<()>>,
+            reads: Arc<AtomicUsize>,
+        }
+
+        impl DataSource for Gated {
+            fn open(&self, path: &LookupKey) -> Result<Vec<u8>, Diag> {
+                self.reads.fetch_add(1, Ordering::Relaxed);
+                if path.as_bytes() == b"a.png" {
+                    self.started.send(()).unwrap();
+                    self.wait.lock().unwrap().recv_timeout(Duration::from_secs(5)).unwrap();
+                    Ok(png_2x1())
+                } else {
+                    self.release.send(()).unwrap();
+                    Ok(png_solid([1, 2, 3, 255]))
+                }
+            }
+            fn exists(&self, _: &LookupKey) -> bool {
+                true
+            }
+            fn list(&self, _: &LookupKey) -> Result<Vec<yu_vfs::Entry>, Diag> {
+                Ok(vec![])
+            }
+            fn source_name(&self) -> &str {
+                "gated"
+            }
+        }
+        let (started, ready) = mpsc::channel();
+        let (release, wait) = mpsc::channel();
+        let reads = Arc::new(AtomicUsize::new(0));
+        let source = Gated {
+            started,
+            release,
+            wait: Mutex::new(wait),
+            reads: Arc::clone(&reads),
+        };
+        let mut store = TextureStore::new(Box::new(source), Codec::Cp932, vec![ImageFormat::Png]);
+        store.set_prefetch_enabled(true);
+        let keys = [b"a.png".to_vec(), b"b.png".to_vec()];
+        assert_eq!(store.prefetch_request(&keys), 2);
+        ready.recv_timeout(Duration::from_secs(5)).unwrap();
+        store.preload_parallel(&keys);
+        assert_eq!(store.prefetch_stats().0, 1);
+        assert_eq!(store.prefetch_stats().4, 0);
+        assert_eq!(store.resolve(&keys[0]).unwrap().width, 2);
+        assert_eq!(store.resolve(&keys[1]).unwrap().pixel(0, 0), Some([1, 2, 3, 255]));
+        store.set_prefetch_enabled(false);
+        assert_eq!(reads.load(Ordering::Relaxed), 2);
+    }
+
+    #[test]
+    fn stale_prefetch_cannot_replace_a_new_request_after_runtime_override() {
+        let mut store = store(&[], vec![ImageFormat::Png]);
+        let samples = store.samples();
+        let (tx, done) = std::sync::mpsc::channel();
+        let old = Arc::new(AtomicBool::new(true));
+        let new = Arc::new(AtomicBool::new(true));
+        let key = b"foo".to_vec();
+        let mut pending = FxHashMap::default();
+        pending.insert(key.clone(), Arc::clone(&old));
+        store.prefetch = Some(PrefetchWorker {
+            jobs: None,
+            done,
+            handle: None,
+            pending,
+        });
+        store.insert_rgba(&key, 1, 1, vec![1, 2, 3, 255]);
+        assert!(store.prefetch.as_ref().unwrap().pending.is_empty());
+        assert!(samples.get(&key).is_none());
+        store.set_budget_bytes(1);
+        let worker = store.prefetch.as_mut().unwrap();
+        worker.pending.insert(key.clone(), Arc::clone(&new));
+        for (claimed, color) in [(old, 1), (new, 2)] {
+            let texture = Texture {
+                width: 1,
+                height: 1,
+                rgba: vec![color, 0, 0, 255],
+            };
+            tx.send(PrefetchDone {
+                key: key.clone(),
+                resolved: b"foo.png".to_vec(),
+                outcome: PrefetchOutcome::Decoded(Ok(texture)),
+                claimed,
+            })
+            .unwrap();
+        }
+        drop(tx);
+        assert_eq!(store.resolve(&key).unwrap().pixel(0, 0), Some([2, 0, 0, 255]));
+        assert_eq!(store.prefetch_stats(), (1, 1, 0, 0, 0));
+    }
+
+    #[test]
+    fn sampler_sees_static_assets_without_pinning_or_publishing_overlays() {
+        let mut store = store(&[(b"foo.png", png_2x1())], vec![ImageFormat::Png]);
+        let samples = store.samples();
+        store.set_prefetch_enabled(true);
+        store.prefetch_request(&[b"foo".to_vec()]);
+        wait_prefetch_idle(&mut store);
+        let prefetched = samples.get(b"foo").unwrap();
+        let promoted = store.resolve_shared(b"foo").unwrap();
+        assert!(Rc::ptr_eq(&promoted, &prefetched));
+        drop((promoted, prefetched));
+        store.set_budget_bytes(1);
+        assert!(samples.get(b"foo").is_none());
+        store.preload_parallel(&[b"foo".to_vec()]);
+        let old = samples.get(b"foo").unwrap();
+        store.insert_rgba(b"foo", 1, 1, vec![0, 0, 0, 255]);
+        assert!(samples.get(b"foo").is_none());
+        assert_eq!(old.width, 2);
+        assert_eq!(store.resolve(b"foo").unwrap().width, 1);
+    }
+
+    #[test]
     fn prefetch_decodes_off_thread_and_promotes_without_second_decode() {
         let mut store = store(&[(b"img/foo.png", png_2x1())], vec![ImageFormat::Png]);
         store.set_prefetch_enabled(false);
@@ -2052,6 +2326,57 @@ mod tests {
             key.extend_from_slice(b".png");
             assert!(has_extension(&key, Codec::Cp932), "lead={lead:#04x}");
         }
+    }
+
+    #[test]
+    fn preload_workers_are_lazy_reused_and_commit_in_key_order() {
+        let mut store = store(
+            &[
+                (b"a.png", png_2x1()),
+                (b"b.png", png_2x1()),
+                (b"c.png", png_solid([1, 2, 3, 255])),
+                (b"d.png", png_solid([4, 5, 6, 255])),
+                (b"bad.png", vec![0; 8]),
+            ],
+            vec![ImageFormat::Png],
+        );
+        store.preload_parallel(&[b"a".to_vec(), b"a".to_vec()]);
+        assert!(store.preload_pool.is_none());
+
+        let ids = |store: &TextureStore| {
+            store
+                .preload_pool
+                .as_ref()
+                .unwrap()
+                .workers
+                .iter()
+                .map(|(_, handle)| handle.thread().id())
+                .collect::<Vec<_>>()
+        };
+        store.preload_parallel(&[b"b".to_vec(), b"c".to_vec()]);
+        let first = ids(&store);
+        assert!((1..=2).contains(&first.len()));
+        assert!(store.generation(b"b").unwrap() < store.generation(b"c").unwrap());
+        store.preload_parallel(&[b"d".to_vec(), b"bad".to_vec(), b"a".to_vec()]);
+        assert_eq!(ids(&store), first);
+        assert!(store.generation(b"d").unwrap() < store.generation(b"bad").unwrap());
+        assert_eq!(store.resolve(b"d").unwrap().pixel(0, 0), Some([4, 5, 6, 255]));
+        assert_eq!(store.resolve(b"bad").unwrap_err().code, code::DECODE);
+        assert_eq!(store.decoded_count(), 4);
+    }
+
+    #[test]
+    fn preload_without_workers_decodes_the_entire_batch_inline() {
+        let files = [(b"a.png".as_slice(), png_2x1()), (b"b.png".as_slice(), png_2x1())];
+        let mut store = store(&files, vec![ImageFormat::Png]);
+        store.preload_pool = Some(PreloadPool {
+            limit: 0,
+            workers: Vec::new(),
+        });
+        store.preload_parallel(&[b"a".to_vec(), b"b".to_vec()]);
+        assert_eq!(store.decoded_count(), 2);
+        assert!(store.resident(b"a") && store.resident(b"b"));
+        assert_eq!(store.resolve(b"b").unwrap().pixel(1, 0), Some([0, 255, 0, 128]));
     }
 
     #[test]

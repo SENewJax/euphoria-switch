@@ -224,11 +224,18 @@ void yu_sdl_destroy(void *opaque) {
     SDL_Quit();
 }
 
-size_t yu_sdl_poll(void *opaque, YuEvent *events, size_t capacity) {
+size_t yu_sdl_poll(void *opaque, YuEvent *events, size_t capacity, uint8_t *redraw) {
     YuSdlContext *ctx = opaque;
     size_t count = 0;
+    *redraw = 0;
     SDL_Event event;
     while (SDL_PollEvent(&event)) {
+        // Keep the refresh request even if the input queue has filled up.
+        if (event.type == SDL_WINDOWEVENT || event.type == SDL_APP_DIDENTERFOREGROUND ||
+            event.type == SDL_RENDER_DEVICE_RESET || event.type == SDL_RENDER_TARGETS_RESET) {
+            *redraw = 1;
+            continue;
+        }
         if (event.type == SDL_CONTROLLERAXISMOTION) {
             if (event.caxis.axis == SDL_CONTROLLER_AXIS_LEFTX) {
                 yu_axis_latest(events, capacity, &count, 5, event.caxis.value);

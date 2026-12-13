@@ -657,7 +657,7 @@ const FLUSH_ENTRIES: u32 = 4;
 #[derive(Debug, Default)]
 struct Pending {
     completed: hal::FenceValue,
-    in_flight: Vec<(hal::FenceValue, Box<DkFence>)>,
+    in_flight: std::collections::VecDeque<(hal::FenceValue, Box<DkFence>)>,
 }
 
 #[derive(Debug)]
@@ -672,13 +672,13 @@ impl Fence {
     /// Retires every fence that has signalled, in order, and returns the last value reached.
     fn poll(&self) -> hal::FenceValue {
         let mut state = self.state.lock();
-        while let Some((value, fence)) = state.in_flight.first_mut() {
+        while let Some((value, fence)) = state.in_flight.front_mut() {
             if unsafe { dkFenceWait(&mut **fence, 0) } != DkResult::DkResult_Success {
                 break;
             }
             let value = *value;
             state.completed = state.completed.max(value);
-            state.in_flight.remove(0);
+            state.in_flight.pop_front();
         }
         state.completed
     }
@@ -1208,7 +1208,11 @@ impl hal::Queue for Queue {
         let queue = self.shared.queue;
         let mut q = self.shared.lock_queue();
         let started = stats::ticks();
-        q.reclaim();
+        // Ring accounting is conservative until polled. Batch small submissions
+        // to avoid probing an unfinished fence at every submit, even on idle menus.
+        if q.fenced.len() >= 8 {
+            q.reclaim();
+        }
         // The GPU's ring holds 2048 GPFIFO entries, libnx's channel as many between kickoffs, and a kickoff that does
         // not fit times out (LibnxNvidiaError_Timeout, "gpu channel kickoff failed"): before a list could overrun
         // them, the GPU is let finish what it has (the wait flushes). Otherwise the submission is one flush, below:
@@ -1216,10 +1220,15 @@ impl hal::Queue for Queue {
         // every one (gpu_base.cpp).
         for cb in command_buffers {
             for &(list, entries) in &cb.lists {
-                if q.in_flight + entries + FLUSH_ENTRIES > RING_BUDGET {
-                    unsafe { dkQueueWaitIdle(queue) };
-                    q.idle();
-                    stats::RING_WAITS.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+                let required = entries + FLUSH_ENTRIES;
+                if q.in_flight + required > RING_BUDGET {
+                    // Earlier submissions may have finished while we were issuing lists.
+                    q.reclaim();
+                    if q.in_flight + required > RING_BUDGET {
+                        unsafe { dkQueueWaitIdle(queue) };
+                        q.idle();
+                        stats::RING_WAITS.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+                    }
                 }
                 q.add(entries);
                 unsafe { dkQueueSubmitCommands(queue, list) };
@@ -1270,7 +1279,7 @@ impl hal::Queue for Queue {
                 }
             }
         }
-        fence.state.lock().in_flight.push((fence_value, dk));
+        fence.state.lock().in_flight.push_back((fence_value, dk));
         stats::SUBMITS.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
         stats::SUBMIT_TICKS.fetch_add(stats::ticks() - started, core::sync::atomic::Ordering::Relaxed);
         Ok(())
@@ -1593,6 +1602,9 @@ impl hal::Device for Device {
         let ns = timeout.map_or(-1, |t| i64::try_from(t.as_nanos()).unwrap_or(i64::MAX));
         {
             let mut state = fence.state.lock();
+            if state.completed >= value {
+                return Ok(true);
+            }
             let Some((_, dk)) = state.in_flight.iter_mut().find(|(v, _)| *v >= value) else {
                 // Not submitted yet: nothing to wait on.
                 return Ok(false);

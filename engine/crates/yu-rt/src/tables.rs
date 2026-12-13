@@ -423,7 +423,7 @@ pub struct ScriptFile {
 
     code_offsets: Vec<u32>,
 
-    window_offsets: Vec<u32>,
+    window_offsets: std::sync::OnceLock<Vec<u32>>,
 }
 
 impl ScriptFile {
@@ -464,9 +464,6 @@ impl ScriptFile {
         }
         let windows: Vec<WindowRec> = segs.args_index.chunks_exact(12).map(WindowRec::from_bytes).collect();
         let code_offsets = segs.code_offsets;
-        let mut window_offsets: Vec<u32> = windows.iter().map(|w| w.offset).collect();
-        window_offsets.sort_unstable();
-        window_offsets.dedup();
         let mut pool = segs.args_data;
         pool.extend_from_slice(&segs.line_numbers);
         Ok(Self {
@@ -478,7 +475,7 @@ impl ScriptFile {
             pool,
             part4: segs.line_numbers,
             code_offsets,
-            window_offsets,
+            window_offsets: std::sync::OnceLock::new(),
         })
     }
 
@@ -517,10 +514,15 @@ impl ScriptFile {
     }
 
     fn next_window_offset(&self, start: usize) -> Option<usize> {
-        let index = self
-            .window_offsets
-            .partition_point(|&offset| (offset as usize) <= start);
-        self.window_offsets.get(index).map(|&offset| offset as usize)
+        // Only the record-delimited literal repair path needs the next window.
+        let offsets = self.window_offsets.get_or_init(|| {
+            let mut offsets: Vec<_> = self.windows.iter().map(|w| w.offset).collect();
+            offsets.sort_unstable();
+            offsets.dedup();
+            offsets
+        });
+        let index = offsets.partition_point(|&offset| (offset as usize) <= start);
+        offsets.get(index).map(|&offset| offset as usize)
     }
 
     pub fn part4(&self) -> &[u8] {
@@ -793,6 +795,12 @@ mod tests {
         let w = sf.group_windows(0)[0];
         assert_eq!((w.kind, w.slot, w.length), (43, 1, payload.len() as u32));
         assert_eq!(sf.window_payload(&w), Some(payload.as_slice()));
+        assert!(sf.window_offsets.get().is_none());
+        assert_eq!(
+            sf.window_payload_with_tail(&w),
+            Some((payload.as_slice(), line_no.as_slice()))
+        );
+        assert_eq!(sf.window_offsets.get().unwrap().as_slice(), &[w.offset]);
         assert_eq!(sf.part4(), line_no.as_slice());
         assert_eq!(sf.source_position(0), Some(9));
     }

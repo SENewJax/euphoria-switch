@@ -11,7 +11,7 @@ use crate::input::{
 unsafe extern "C" {
     fn yu_sdl_new(width: c_int, height: c_int, out: *mut *mut c_void) -> c_int;
     fn yu_sdl_destroy(ctx: *mut c_void);
-    fn yu_sdl_poll(ctx: *mut c_void, events: *mut YuEvent, capacity: usize) -> usize;
+    fn yu_sdl_poll(ctx: *mut c_void, events: *mut YuEvent, capacity: usize, redraw: *mut u8) -> usize;
     fn yu_sdl_error() -> *const c_char;
 }
 
@@ -63,7 +63,7 @@ impl Display {
         self.quit
     }
 
-    pub fn poll_events(&mut self, engine: &mut Engine) {
+    pub fn poll_events(&mut self, engine: &mut Engine) -> bool {
         let mut events = [YuEvent {
             kind: 0,
             code: 0,
@@ -75,7 +75,8 @@ impl Display {
         if self.cancel_pending && !config_visible(engine) {
             self.cancel_pending = false;
         }
-        let count = unsafe { yu_sdl_poll(self.ctx, events.as_mut_ptr(), events.len()) };
+        let mut redraw = 0;
+        let count = unsafe { yu_sdl_poll(self.ctx, events.as_mut_ptr(), events.len(), &mut redraw) };
         for event in &events[..count] {
             match event.kind {
                 0 => self.quit = true,
@@ -100,6 +101,7 @@ impl Display {
         }
         self.move_pointer(engine);
         self.update_scroll(engine);
+        redraw != 0
     }
 
     fn handle_button(&mut self, code: u8, value: u8, engine: &mut Engine) {

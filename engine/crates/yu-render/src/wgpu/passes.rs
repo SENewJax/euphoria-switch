@@ -1,4 +1,5 @@
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use rustc_hash::FxHashMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::rc::Rc;
 
 use crate::core::{AssetIssue, RenderReport, SkippedOp, TextPaintStats, TextureStore, SOLID_BLACK_PX};
@@ -116,6 +117,8 @@ pub(crate) struct BlitCmd {
 pub(crate) struct FramePlan {
     pub passes: Vec<PlannedPass>,
     pub vertices: Vec<Vertex>,
+    // Survives clear(), but never holds texture handles or layer allocations alive.
+    pub sprites: Vec<SpritePass>,
 
     pub transition_bind_groups: Vec<wgpu::BindGroup>,
 
@@ -131,12 +134,138 @@ pub(crate) struct FramePlan {
     pub text_jobs: Vec<crate::wgpu::text_gpu::TextGpuJob>,
 }
 
+struct Sprite {
+    layer: std::sync::Weak<Layer>,
+    generation: Option<u64>,
+    vertices: [Vertex; 6],
+    draw: Draw,
+}
+
+#[derive(Default)]
+pub(crate) struct SpritePass {
+    key: Option<(u64, yu_gfx::TextureFilter)>,
+    clear: Option<wgpu::Color>,
+    slots: Vec<Option<Sprite>>,
+}
+
+impl SpritePass {
+    /// Reuse only direct asset and solid quads. Text, copied surfaces, masks,
+    /// transitions and nested groups must still go through dependency resolution.
+    pub fn plan(
+        &mut self,
+        planner: &mut Planner<'_>,
+        ops: &[Op],
+        out: &mut PlannedPass,
+        target: u64,
+    ) -> Result<bool, Diag> {
+        let key = (target, planner.frame.filter);
+        if self.key != Some(key) {
+            self.key = Some(key);
+            self.slots.clear();
+        }
+        // The clear affects retained pixels, not quad geometry or bindings.
+        let same_clear = self.clear.replace(out.clear) == Some(out.clear);
+        let mut unchanged = same_clear && !ops.is_empty() && ops.len() == self.slots.len();
+        self.slots.resize_with(ops.len(), || None);
+        out.draws.reserve(ops.len());
+        let mut checked = None;
+        for (op, slot) in ops.iter().zip(&mut self.slots) {
+            let eligible = match op {
+                Op::Layer(layer)
+                    if !planner.trace_geometry
+                        && !op_trace()
+                        && matches!(layer.texture, TextureRef::Asset(_) | TextureRef::SolidBlack1x1)
+                        && planner.contents.for_layer(&layer.id, &layer.texture).is_none() =>
+                {
+                    Some(layer)
+                }
+                _ => None,
+            };
+            if let (Some(layer), Some(hit)) = (eligible, slot.as_ref()) {
+                let id = hit.draw.texture_id;
+                if hit.layer.as_ptr() == std::sync::Arc::as_ptr(layer)
+                    && (checked == Some((id, hit.draw.filter))
+                        || (planner.gpu.get(id).is_some()
+                            && planner.pipelines.bind_group(id, hit.draw.filter).is_some()))
+                    && match &layer.texture {
+                        TextureRef::Asset(k) => {
+                            planner.gpu.asset_id(k) == Some(id)
+                                && hit.generation.is_some()
+                                && hit.generation == planner.textures.generation(k)
+                        }
+                        _ => true,
+                    }
+                {
+                    checked = Some((id, hit.draw.filter));
+                    planner.vertices.extend_from_slice(&hit.vertices);
+                    out.draws.push(hit.draw.clone());
+                    planner.acc.ops_total += 1;
+                    planner.drawn();
+                    continue;
+                }
+            }
+            unchanged = false;
+            checked = None;
+            let start = planner.vertices.len();
+            planner.plan_op(op, out)?;
+            *slot = eligible.and_then(|layer| {
+                let vertices = planner.vertices[start..].try_into().ok()?;
+                let draw = out.draws.last()?.clone();
+                let generation = match &layer.texture {
+                    TextureRef::Asset(key) => planner.textures.generation(key),
+                    _ => None,
+                };
+                Some(Sprite {
+                    layer: std::sync::Arc::downgrade(layer),
+                    generation,
+                    vertices,
+                    draw,
+                })
+            });
+        }
+        Ok(unchanged)
+    }
+}
+
+fn outside(x: f64, y: f64, w: f64, h: f64, width: u32, height: u32) -> bool {
+    // Signed scale mirrors around the origin. Keep partially visible and
+    // fractional quads intact to preserve the rasterizer's sampling rules.
+    (x <= 0.0 && x + w <= 0.0)
+        || (x >= width as f64 && x + w >= width as f64)
+        || (y <= 0.0 && y + h <= 0.0)
+        || (y >= height as f64 && y + h >= height as f64)
+}
+
+#[test]
+fn sprite_bounds_keep_partial_and_mirrored_quads() {
+    assert!(!outside(-1.75, 1.0, 2.0, 1.0, 32, 32));
+    assert!(!outside(33.0, 1.0, -2.0, 1.0, 32, 32));
+    assert!(!outside(1.0, 33.0, 2.0, -2.0, 32, 32));
+    assert!(outside(-2.0, 1.0, 2.0, 1.0, 32, 32));
+    assert!(outside(36.0, 1.0, -4.0, 1.0, 32, 32));
+    assert!(outside(1.0, -3.0, 2.0, -2.0, 32, 32));
+    assert!(outside(1.0, 32.0, 2.0, 2.0, 32, 32));
+}
+
+impl FramePlan {
+    pub fn clear(&mut self) {
+        self.vertices.clear();
+        self.passes.clear();
+        self.transition_bind_groups.clear();
+        self.transition_buffers.clear();
+        self.aux_bind_groups.clear();
+        self.views.clear();
+        self.textures.clear();
+        self.text_jobs.clear();
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(crate) struct Planner<'a> {
     pub(crate) ctx: &'a GpuContext,
     pub(crate) frame: &'a CompositorFrame,
 
-    pub(crate) layers: &'a HashMap<&'a LayerId, &'a Layer>,
+    pub(crate) layers: &'a FxHashMap<&'a LayerId, &'a Layer>,
     pub(crate) textures: &'a mut TextureStore,
     pub(crate) gpu: &'a mut TextureCache,
     pub(crate) pipelines: &'a mut PipelineCache,
@@ -459,6 +588,23 @@ impl Planner<'_> {
 
         let (scale_x, scale_y) = layer.affine_scale();
         let alpha = fixed_pipeline_alpha(layer.alpha) as f32;
+        if !self.trace_geometry
+            && explicit_size.is_some_and(|size| {
+                outside(
+                    x,
+                    y,
+                    f64::from(size.width) * scale_x,
+                    f64::from(size.height) * scale_y,
+                    self.dst_width,
+                    self.dst_height,
+                )
+            })
+            && matches!(layer.texture, TextureRef::SolidBlack1x1 | TextureRef::Asset(_))
+            && self.contents.for_layer(&layer.id, &layer.texture).is_none()
+        {
+            self.drawn();
+            return Ok(());
+        }
         if self.trace_geometry {
             log::trace!(
                 target: "yu-render",
@@ -856,6 +1002,10 @@ impl Planner<'_> {
         kind: DrawKind,
         uv: [f32; 4],
     ) -> Result<(), Diag> {
+        if outside(x, y, width, height, self.dst_width, self.dst_height) {
+            self.drawn();
+            return Ok(());
+        }
         let opaque_tex = matches!(kind, DrawKind::GroupQuad);
         if !self.pipelines.ensure_pipeline(self.ctx, blend, opaque_tex)? {
             return Err(Diag::fatal(code::TARGET, yu_log::Boundary::Platform)

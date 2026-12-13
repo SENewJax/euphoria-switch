@@ -8,6 +8,7 @@ docker_args=(
   --user "$(id -u):$(id -g)"
   -e CARGO_HOME=/work/target/cargo-home
   -e "EUPHORIA_BUNDLE_GAME=${EUPHORIA_BUNDLE_GAME:-auto}"
+  -e "YU_SWITCH_GPU_TEXT=${YU_SWITCH_GPU_TEXT:-0}"
   -v "$ROOT:/work"
   -w /work
 )

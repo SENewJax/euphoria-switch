@@ -27,7 +27,7 @@ struct Params {
     _pad: u32,
     // ROTATION 的 (sin, cos, cx, cy);其余模式不用。
     m: vec4<f32>,
-    // 需要额外整数参数的模式:旋涡的 maxr、扩散的 (方向, it, 基数, 每行块数)。
+    // 需要额外整数参数的模式:旋涡的 maxr、扩散的 (方向, it, 本遍初始种子, 每行块数)。
     n: vec4<u32>,
 };
 
@@ -70,17 +70,15 @@ const PERM: array<u32, 96> = array<u32, 96>(
     2u, 0u, 1u, 3u, 0u, 2u, 1u, 3u, 1u, 0u, 2u, 3u, 0u, 1u, 2u, 3u,
 );
 
-// 官方 `_rand()`(MSVC LCG,种子 1)跳 `steps` 步;`s -> a*s+c` 的二进制幂复合。
-fn lcg_jump(steps: u32) -> u32 {
+// MSVC LCG. The CPU supplies the state at the start of this pass.
+fn lcg_jump(seed: u32, steps: u32) -> u32 {
     var a: u32 = 0x343fdu;
     var c: u32 = 0x269ec3u;
-    var ra: u32 = 1u;
-    var rc: u32 = 0u;
+    var state = seed;
     var left: u32 = steps;
     loop {
         if ((left & 1u) == 1u) {
-            ra = ra * a;
-            rc = rc * a + c;
+            state = state * a + c;
         }
         let na = a * a;
         let nc = c * (a + 1u);
@@ -89,7 +87,7 @@ fn lcg_jump(steps: u32) -> u32 {
         left = left >> 1u;
         if (left == 0u) { break; }
     }
-    return ra + rc;
+    return state;
 }
 
 // 官方 SEPIA 的「向零截断除以 2^20」(`sar 0x13` + `shr 0xc` 的符号修正)。
@@ -202,33 +200,23 @@ fn fs_main(@builtin(position) frag: vec4<f32>) -> @location(0) vec4<f32> {
     }
     // BLUR-X / BLUR-Y:窗口在边界收缩,除数 = 实际像素数;alpha 保留。
     if (u.mode == 10u || u.mode == 11u) {
+        // The center was already loaded for alpha. Only fetch the clipped
+        // neighbours; their coordinates are in range by construction.
+        let horiz = u.mode == 10u;
+        let axis = select(vec2<i32>(0, 1), vec2<i32>(1, 0), horiz);
+        let coord = select(p.y, p.x, horiz);
+        let last = select(d.y, d.x, horiz) - 1;
         let r = max(1, u.amount);
-        var acc = vec3<u32>(0u, 0u, 0u);
-        var cnt = 0u;
-        if (u.mode == 10u) {
-            let lo = max(0, p.x - r);
-            let hi = min(d.x - 1, p.x + r);
-            var k = lo;
-            loop {
-                if (k > hi) { break; }
-                let q = load(vec2<i32>(k, p.y));
-                acc = acc + vec3<u32>(q.x, q.y, q.z);
-                cnt = cnt + 1u;
-                k = k + 1;
-            }
-        } else {
-            let lo = max(0, p.y - r);
-            let hi = min(d.y - 1, p.y + r);
-            var k = lo;
-            loop {
-                if (k > hi) { break; }
-                let q = load(vec2<i32>(p.x, k));
-                acc = acc + vec3<u32>(q.x, q.y, q.z);
-                cnt = cnt + 1u;
-                k = k + 1;
-            }
+        let left = min(coord, r);
+        let right = min(last - coord, r);
+        var acc = rgb;
+        for (var k = 1; k <= left; k += 1) {
+            acc += vec3<u32>(round(textureLoad(t_src, p - axis * k, 0).rgb * 255.0));
         }
-        let n = max(1u, cnt);
+        for (var k = 1; k <= right; k += 1) {
+            acc += vec3<u32>(round(textureLoad(t_src, p + axis * k, 0).rgb * 255.0));
+        }
+        let n = u32(left + right + 1);
         return pack(vec4<u32>(acc / vec3<u32>(n), px.w));
     }
     // RASTER 族(16/17/18):`SET`=幅度、`SET2`=相位(度);位移向零截断;
@@ -298,8 +286,8 @@ fn fs_main(@builtin(position) frag: vec4<f32>) -> @location(0) vec4<f32> {
             }
         }
         if (!covered) { return pack(px); }
-        let k = u.n.z + u32(row) * u.n.w + u32(col);
-        let state = lcg_jump(k + 1u);
+        let k = u32(row) * u.n.w + u32(col);
+        let state = lcg_jump(u.n.z, k + 1u);
         let idx = (((state >> 16u) & 0x7fffu) % 24u) * 4u;
         let role = u32((p.y - by) * 2 + (p.x - bx));
         let src_role = PERM[idx + role];

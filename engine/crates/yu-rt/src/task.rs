@@ -203,6 +203,7 @@ pub struct Scheduler {
     nodes: Vec<TaskNode>,
     frame: u64,
     next_seq: u64,
+    order_dirty: bool,
 
     extra_frame: bool,
 
@@ -221,6 +222,7 @@ impl Scheduler {
             nodes: Vec::new(),
             frame: 0,
             next_seq: 0,
+            order_dirty: false,
             extra_frame: false,
             pump_cap: None,
         }
@@ -253,6 +255,9 @@ impl Scheduler {
         if let Some(i) = self.nodes.iter().position(|n| n.id == seed.id) {
             let mut node = self.nodes.remove(i);
             node.reconfigure(seed);
+            // Insertion orders ties by insertion time, the end-of-frame
+            // order instead uses the original sequence of this task.
+            self.order_dirty = true;
             insert_sorted(&mut self.nodes, node)
         } else {
             self.spawn(seed)
@@ -288,6 +293,7 @@ impl Scheduler {
     }
 
     pub fn node_mut(&mut self, id: &str) -> Option<&mut TaskNode> {
+        self.order_dirty = true;
         self.nodes.iter_mut().find(|n| n.id == id)
     }
 
@@ -343,7 +349,6 @@ impl Scheduler {
         let stamp = self.frame;
         let mut nodes = std::mem::take(&mut self.nodes);
 
-        let end = nodes.len();
         let mut ctx = PumpCtx {
             cap: self.pump_cap,
             extra: false,
@@ -351,14 +356,18 @@ impl Scheduler {
             next_seq: self.next_seq,
             program_exit: None,
             view_dirty: true,
+            order_dirty: std::mem::take(&mut self.order_dirty),
+            next_index: 0,
         };
-        let mut visited = 0usize;
-        while visited < end {
-            let Some(i) = nodes.iter().position(|n| n.last_frame != stamp) else {
-                break;
-            };
+        // New tasks stay in pending until the next logical frame. Removal
+        // adjusts next_index; reconfiguring an existing task keeps its slot.
+        while ctx.next_index < nodes.len() {
+            let i = ctx.next_index;
+            ctx.next_index += 1;
+            if nodes[i].last_frame == stamp {
+                continue;
+            }
             nodes[i].last_frame = stamp;
-            visited += 1;
             if !nodes[i].enabled || !nodes[i].active || nodes[i].finished {
                 continue;
             }
@@ -390,8 +399,7 @@ impl Scheduler {
             if nodes[i].wait_frames > 0 || time_resting {
                 continue;
             }
-            let seq = nodes[i].seq;
-            pump_node(exec, &mut nodes, seq, &mut ctx, report);
+            pump_node(exec, &mut nodes, i, &mut ctx, report);
             report.tasks_stepped += 1;
             if ctx.program_exit.is_some() {
                 break;
@@ -406,8 +414,10 @@ impl Scheduler {
             }
             pending.clear();
         }
-        nodes.append(&mut pending);
-        sort_nodes(&mut nodes);
+        if ctx.order_dirty || !pending.is_empty() {
+            nodes.append(&mut pending);
+            sort_nodes(&mut nodes);
+        }
         self.nodes = nodes;
         self.extra_frame |= extra;
         report.program_exit = ctx.program_exit;
@@ -453,12 +463,14 @@ struct PumpCtx {
     program_exit: Option<ProgramExit>,
 
     view_dirty: bool,
+    order_dirty: bool,
+    next_index: usize,
 }
 
 fn pump_node(
     exec: &mut dyn TaskExecutor,
     nodes: &mut Vec<TaskNode>,
-    seq: u64,
+    mut cur: usize,
     ctx: &mut PumpCtx,
     report: &mut ChainReport,
 ) {
@@ -466,7 +478,7 @@ fn pump_node(
     let mut pumped = 0usize;
     let mut finished = false;
 
-    let mut cur_index: Option<usize> = None;
+    let seq = nodes[cur].seq;
 
     if ctx.view_dirty {
         exec.sync_task_view(view_of(nodes, &ctx.pending));
@@ -479,24 +491,17 @@ fn pump_node(
             }
         }
 
-        let cur = match cur_index {
-            Some(index) if nodes.get(index).is_some_and(|node| node.seq == seq) => index,
-            _ => {
-                let Some(index) = nodes.iter().position(|n| n.seq == seq) else {
-                    break;
-                };
-                cur_index = Some(index);
-                index
-            }
-        };
         let budget = cap.map_or(usize::MAX, |c| c.saturating_sub(pumped));
+        let priority = nodes[cur].priority;
         let (ran, out) = exec.step_burst(&mut nodes[cur], budget);
+        ctx.order_dirty |= priority != nodes[cur].priority || seq != nodes[cur].seq;
         let mut chain_changed = false;
         for effect in exec.drain_effects() {
             match effect {
                 Effect::RequestExtraFrame => ctx.extra = true,
                 Effect::SpawnTask(seed) => {
                     if let Some(n) = nodes.iter_mut().find(|n| n.id == seed.id) {
+                        ctx.order_dirty |= n.priority != seed.priority;
                         n.reconfigure(seed);
                     } else if let Some(n) = ctx.pending.iter_mut().find(|n| n.id == seed.id) {
                         n.reconfigure(seed);
@@ -526,11 +531,16 @@ fn pump_node(
                 }
                 Effect::FinishTask(id) => {
                     if let Some(pos) = nodes.iter().position(|n| n.id == id && !n.finished) {
-                        let removed = nodes.remove(pos);
-                        exec.task_removed(&id);
-                        if removed.seq == seq {
+                        nodes.remove(pos);
+                        if pos < ctx.next_index {
+                            ctx.next_index -= 1;
+                        }
+                        if pos < cur {
+                            cur -= 1;
+                        } else if pos == cur {
                             finished = true;
                         }
+                        exec.task_removed(&id);
                     } else if let Some(pos) = ctx.pending.iter().position(|n| n.id == id) {
                         ctx.pending.remove(pos);
                         exec.task_removed(&id);
@@ -540,8 +550,6 @@ fn pump_node(
             }
         }
         if chain_changed {
-            cur_index = None;
-
             exec.sync_task_view(view_of(nodes, &ctx.pending));
             ctx.view_dirty = false;
         }
@@ -550,24 +558,14 @@ fn pump_node(
             break;
         }
 
-        let node_now = |nodes: &[TaskNode]| {
-            if chain_changed {
-                nodes.iter().position(|n| n.seq == seq)
-            } else {
-                Some(cur)
-            }
-        };
         match out {
             Ok(StepOutcome::Continue) => {
                 pumped += ran;
-                if chain_changed && nodes.iter().position(|n| n.seq == seq).is_none() {
+                if nodes[cur].seq != seq {
                     break;
                 }
             }
             Ok(StepOutcome::Yield | StepOutcome::TextYield) => {
-                let Some(cur) = node_now(nodes) else {
-                    break;
-                };
                 pumped += ran;
                 nodes[cur].steps += 1;
                 if matches!(out, Ok(StepOutcome::TextYield)) {
@@ -576,9 +574,6 @@ fn pump_node(
                 break;
             }
             Ok(StepOutcome::Finish) => {
-                let Some(cur) = node_now(nodes) else {
-                    break;
-                };
                 pumped += ran;
                 nodes[cur].finished = true;
                 nodes[cur].steps += 1;
@@ -587,10 +582,6 @@ fn pump_node(
                 break;
             }
             Ok(StepOutcome::ExitProgram { restart }) => {
-                let Some(cur) = node_now(nodes) else {
-                    break;
-                };
-
                 pumped += ran;
                 nodes[cur].finished = true;
                 nodes[cur].steps += 1;
@@ -599,9 +590,6 @@ fn pump_node(
                 break;
             }
             Err(e) => {
-                let Some(cur) = node_now(nodes) else {
-                    break;
-                };
                 pumped += ran.saturating_sub(1);
 
                 let (id, script_id, pc, main) = (
@@ -619,11 +607,6 @@ fn pump_node(
                 ctx.view_dirty = true;
                 break;
             }
-        }
-    }
-    if finished {
-        if let Some(cur) = nodes.iter().position(|n| n.seq == seq) {
-            nodes[cur].finished = true;
         }
     }
     report.commands_pumped += pumped as u64;
@@ -825,6 +808,62 @@ mod tests {
             1,
             "after TASKEND pumping stops immediately; the next command does not run"
         );
+    }
+
+    #[test]
+    fn removing_previous_current_and_future_tasks_keeps_the_next_cursor() {
+        let mut s = Scheduler::new();
+        for id in ["a", "b", "c", "d", "e", "f"] {
+            s.spawn(seed(id));
+        }
+        let mut exec = MockExec::new()
+            .script("b", vec![StepOutcome::Continue, StepOutcome::TextYield])
+            .effects(
+                "b",
+                vec![Effect::FinishTask("a".into()), Effect::FinishTask("d".into())],
+            )
+            .effects(
+                "c",
+                vec![
+                    Effect::FinishTask("c".into()),
+                    Effect::SpawnTask(seed_z("c", 5)),
+                    Effect::FinishTask("e".into()),
+                ],
+            );
+        let r = s.tick_frame(&mut exec, 0);
+        assert_eq!(exec.calls, ["a", "b", "b", "c", "f"]);
+        assert_eq!((r.tasks_stepped, r.commands_pumped), (4, 4));
+        assert!(s.find_by_id("b").unwrap().text_rest);
+        assert_eq!(s.find_by_id("c").unwrap().steps, 0);
+        exec.calls.clear();
+        s.tick_frame(&mut exec, 0);
+        assert_eq!(exec.calls, ["c", "b", "f"]);
+    }
+
+    #[test]
+    fn reconfigure_reorders_only_after_current_frame_and_never_runs_twice() {
+        let mut s = Scheduler::new();
+        for id in ["a", "b", "c", "d"] {
+            s.spawn(seed(id));
+        }
+        let mut exec = MockExec::new().effects(
+            "b",
+            vec![
+                Effect::SpawnTask(seed_z("a", 2)),
+                Effect::SpawnTask(seed_z("d", 3)),
+                Effect::SetEnabled("c".into(), false),
+            ],
+        );
+        s.tick_frame(&mut exec, 0);
+        assert_eq!(exec.calls, ["a", "b", "d"]);
+        exec.calls.clear();
+        s.tick_frame(&mut exec, 0);
+        assert_eq!(exec.calls, ["d", "a", "b"]);
+        exec.calls.clear();
+        s.node_mut("b").unwrap().priority = 4;
+        s.tick_frame(&mut exec, 0);
+        assert_eq!(exec.calls, ["d", "a", "b"]);
+        assert_eq!(s.nodes()[0].id, "b");
     }
 
     #[test]

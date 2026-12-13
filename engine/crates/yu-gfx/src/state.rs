@@ -227,6 +227,13 @@ struct MenuEntry {
     code: Option<i64>,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FrameRefresh {
+    Unchanged,
+    Updated,
+    Rebuild,
+}
+
 pub struct GfxState {
     params: ParamTable,
     config: GfxConfig,
@@ -241,6 +248,10 @@ pub struct GfxState {
 
     frame_start_seq: u64,
     frame: u64,
+    // Independent of the VM clock. Committing a texture prefix also changes the next frame.
+    frame_revision: std::cell::Cell<u64>,
+    structural_revision: std::cell::Cell<u64>,
+    screen_hashes: std::cell::RefCell<ScreenHashes>,
 
     style: TextStyle,
 
@@ -488,6 +499,9 @@ impl GfxState {
             texture_seq: 0,
             frame_start_seq: 0,
             frame: 0,
+            frame_revision: std::cell::Cell::new(0),
+            structural_revision: std::cell::Cell::new(0),
+            screen_hashes: Default::default(),
             style: TextStyle::default(),
             style_slots: std::array::from_fn(|_| TextStyle::default()),
             style_slot: 0,
@@ -790,10 +804,17 @@ impl GfxState {
     }
 
     pub fn apply_text_frame(&mut self, frame: &yu_rt::text::TextFrame) {
-        self.invalidate_frame();
         let id = text_layer_path(&frame.layer_id);
         let changed =
             self.text_surface.layer.as_ref() != Some(&id) || self.text_surface.page_seq != frame.page_clear_seq;
+        let pending_changed = self.text_pending.as_ref().is_none_or(|p| {
+            p.bytes != frame.bytes || p.flags.as_deref() != Some(frame.flags.as_slice()) || p.style != self.style
+        });
+        if !changed && !pending_changed && self.current_text == id && frame.steps.is_empty() {
+            self.text_surface.applied = frame.first_step;
+            return;
+        }
+        self.invalidate_frame();
         if changed {
             let rev = self.text_surface.rev.wrapping_add(1);
             self.text_surface = TextSurface {
@@ -805,15 +826,11 @@ impl GfxState {
         }
         self.current_text = id;
 
-        let pending_style = self.style.clone();
-        let pending_changed = self.text_pending.as_ref().is_none_or(|p| {
-            p.bytes != frame.bytes || p.flags.as_deref() != Some(frame.flags.as_slice()) || p.style != pending_style
-        });
         if pending_changed {
             self.text_pending = Some(TextPending {
                 bytes: frame.bytes.clone(),
                 flags: Some(frame.flags.clone()),
-                style: pending_style,
+                style: self.style.clone(),
                 frame: self.frame,
             });
         }
@@ -857,8 +874,9 @@ impl GfxState {
     }
 
     pub fn clear_text_pending(&mut self) {
-        self.invalidate_frame();
-        self.text_pending = None;
+        if self.text_pending.take().is_some() {
+            self.invalidate_frame();
+        }
     }
 
     pub fn clear_text(&mut self) {
@@ -886,8 +904,97 @@ impl GfxState {
     }
 
     fn invalidate_frame(&self) {
-        self.pending_baked.borrow_mut().clear();
-        self.pending_copies.borrow_mut().clear();
+        self.frame_revision.set(self.frame_revision.get().wrapping_add(1));
+        self.structural_revision.set(self.frame_revision.get());
+        self.discard_baked();
+    }
+
+    /// Record this alongside the frame, before calling commit_baked.
+    pub fn frame_revision(&self) -> u64 {
+        self.frame_revision.get()
+    }
+
+    /// Reuse a frame produced by this state only if its complete projection is still valid.
+    pub fn refresh_unchanged_frame(&self, previous: &mut CompositorFrame, revision: u64) -> bool {
+        if self.frame_revision.get() != revision {
+            return false;
+        }
+        // Screen copies can generate synthetic passes on their birth frame and pin
+        // snapshot sources for one further frame. Account for skipped logical frames.
+        if previous.frame != self.frame
+            && self
+                .screen_snapshots
+                .values()
+                .any(|s| s.frame.saturating_add(1) >= previous.frame.min(self.frame))
+        {
+            return false;
+        }
+        previous.frame = self.frame;
+        true
+    }
+
+    /// Refresh the last projection of this state. Only translations and positive
+    /// opacity changes can preserve the dependency graph, ordering and pass list.
+    pub fn refresh_frame(&self, previous: &mut CompositorFrame, revision: u64) -> FrameRefresh {
+        if self.refresh_unchanged_frame(previous, revision) {
+            return FrameRefresh::Unchanged;
+        }
+        if revision < self.structural_revision.get()
+            || revision >= self.frame_revision.get()
+            || self.movie_overlay.is_some()
+            || self.subtitle_overlay.is_some()
+            || !self.copy_log.is_empty()
+            || !self.image_log.is_empty()
+            || !self.screen_snapshots.is_empty()
+            || previous
+                .layers
+                .iter()
+                .any(|layer| layer.transition.is_some() || layer.mask.is_some() || !layer.parts.is_empty())
+        {
+            return FrameRefresh::Rebuild;
+        }
+        // A transition may use another layer's position for its mask. Do not
+        // mutate any part of the old projection until eligibility is known.
+        if previous
+            .passes
+            .iter()
+            .flat_map(|pass| &pass.ops)
+            .any(|op| !matches!(op, Op::Layer(_) | Op::Group(_)))
+        {
+            return FrameRefresh::Rebuild;
+        }
+        let mut changed = false;
+        let mut update = |layer: &mut Arc<Layer>| {
+            let current = &self.nodes[&layer.id].layer;
+            if !Arc::ptr_eq(layer, current) {
+                changed |= **layer != **current;
+                *layer = Arc::clone(current);
+            }
+        };
+        previous.layers.iter_mut().for_each(&mut update);
+        if let Some(active) = &mut previous.active_layers {
+            active.iter_mut().for_each(&mut update);
+        }
+        for op in previous.passes.iter_mut().flat_map(|pass| &mut pass.ops) {
+            match op {
+                Op::Layer(layer) => update(layer),
+                Op::Group(group) => update(&mut group.layer),
+                _ => unreachable!(),
+            }
+        }
+        previous.frame = self.frame;
+        if !changed {
+            return FrameRefresh::Unchanged;
+        }
+        self.last_screen_key.set(Some(self.screen_contract_key(
+            &previous.passes,
+            &self.copy_log,
+            &self.image_log,
+            &previous.text_draws,
+            &previous.text_revisions,
+            previous.text_layout.as_ref(),
+        )));
+        FrameRefresh::Updated
     }
 
     pub fn on_domain(
@@ -917,15 +1024,18 @@ impl GfxState {
     }
 
     pub fn on_event(&mut self, ev: &VmEvent) {
-        self.invalidate_frame();
         match ev {
             VmEvent::FrameStart { frame } => {
+                self.discard_baked();
                 self.frame = *frame;
                 self.frame_start_seq = self.texture_seq;
 
-                self.diags.clear();
+                if !self.diags.is_empty() {
+                    self.invalidate_frame();
+                    self.diags.clear();
+                    self.diags_rev = self.diags_rev.wrapping_add(1);
+                }
                 self.last_diag_key = None;
-                self.diags_rev = self.diags_rev.wrapping_add(1);
 
                 self.last_screen_capture = None;
 
@@ -935,9 +1045,15 @@ impl GfxState {
             }
             VmEvent::FrameEnd { frame } => {
                 self.frame = *frame;
+                if !self.pending_removed.is_empty() {
+                    self.invalidate_frame();
+                } else {
+                    self.discard_baked();
+                }
                 self.flush_pending_removals();
             }
             VmEvent::Text { frame, id, bytes } => {
+                self.invalidate_frame();
                 self.frame = *frame;
                 self.current_text = text_layer_path(id);
                 let pending = self.text_pending.get_or_insert_with(TextPending::default);
@@ -955,6 +1071,7 @@ impl GfxState {
                 script,
                 pc,
             } => {
+                self.invalidate_frame();
                 self.frame = *frame;
 
                 self.cur_call = script.zip(*pc);
@@ -1317,41 +1434,29 @@ impl GfxState {
             }
         }
         let mut probe = ProbeCache::default();
-        let mut readers = self.collect_composited(&window_roots, &mut probe);
-        readers.extend(copy_reads.iter().cloned());
-        readers.extend(snapshot_layers.iter().cloned());
-        for id in self.text_draws.keys() {
-            readers.insert(id.clone());
-        }
-        if let Some(target) = text_layout_now.as_ref().and_then(|l| l.target.clone()) {
+        let mut readers = self.collect_composited(&window_roots);
+        readers.extend(&copy_reads);
+        readers.extend(&snapshot_layers);
+        readers.extend(self.text_draws.keys());
+        if let Some(target) = text_layout_now.as_ref().and_then(|l| l.target.as_ref()) {
             readers.insert(target);
         }
-        {
-            let roots: Vec<LayerId> = read_groups.iter().cloned().collect();
-            readers.extend(self.collect_composited(&roots, &mut probe));
-        }
+        readers.extend(self.collect_composited(&read_groups));
 
-        let mut queue: Vec<LayerId> = readers.iter().cloned().collect();
+        let mut queue: Vec<&LayerId> = readers.iter().copied().collect();
         while let Some(id) = queue.pop() {
-            let Some(node) = self.nodes.get(&id) else {
+            let Some(node) = self.nodes.get(id) else {
                 continue;
             };
-            let mut cross: Vec<LayerId> = Vec::new();
-            if let Some(tid) = node.layer.transition.as_ref().and_then(|t| t.tid.as_ref()) {
-                cross.push(tid.clone());
-            }
-            if let Some(mask) = &node.layer.mask {
-                cross.push(mask.clone());
-            }
-            for other in cross {
-                let is_group = self.nodes.get(&other).is_some_and(|n| n.layer.is_group());
-                if readers.insert(other.clone()) {
-                    queue.push(other.clone());
+            let tid = node.layer.transition.as_ref().and_then(|t| t.tid.as_ref());
+            for other in tid.into_iter().chain(&node.layer.mask) {
+                let is_group = self.nodes.get(other).is_some_and(|n| n.layer.is_group());
+                if readers.insert(other) {
+                    queue.push(other);
                 }
                 if is_group && read_groups.insert(other.clone()) {
-                    let more = self.collect_composited(std::slice::from_ref(&other), &mut probe);
-                    for id in more {
-                        if readers.insert(id.clone()) {
+                    for id in self.collect_composited(std::iter::once(other)) {
+                        if readers.insert(id) {
                             queue.push(id);
                         }
                     }
@@ -1512,7 +1617,7 @@ impl GfxState {
         let mut active_ids = readers;
         for pass in &f.passes {
             if let PassTarget::Offscreen(id) = &pass.target {
-                active_ids.insert(id.clone());
+                active_ids.insert(id);
             }
             for op in &pass.ops {
                 Self::for_each_op_layer(op, |id| {
@@ -1521,20 +1626,20 @@ impl GfxState {
             }
         }
         for draw in text_draws_now.iter() {
-            active_ids.insert(draw.target.clone());
+            active_ids.insert(&draw.target);
         }
-        if let Some(target) = text_layout_now.as_ref().and_then(|l| l.target.clone()) {
+        if let Some(target) = text_layout_now.as_ref().and_then(|l| l.target.as_ref()) {
             active_ids.insert(target);
         }
-        active_ids.insert(self.current_text.clone());
+        active_ids.insert(&self.current_text);
 
-        let mut pending: Vec<LayerId> = active_ids.iter().cloned().collect();
-        while let Some(id) = pending.pop() {
-            let Some(parent) = self.nodes.get(&id).and_then(|n| n.parent.clone()) else {
+        queue.extend(active_ids.iter().copied());
+        while let Some(id) = queue.pop() {
+            let Some(parent) = self.nodes.get(id).and_then(|n| n.parent.as_ref()) else {
                 continue;
             };
-            if active_ids.insert(parent.clone()) {
-                pending.push(parent);
+            if active_ids.insert(parent) {
+                queue.push(parent);
             }
         }
 
@@ -1652,7 +1757,7 @@ impl GfxState {
             .sort_by(|a, b| (&a.code, &a.command, &a.detail).cmp(&(&b.code, &b.command, &b.detail)));
         f.screen_snapshots = self.screen_snapshots.clone();
 
-        self.last_screen_key.set(Some(Self::screen_contract_key(
+        self.last_screen_key.set(Some(self.screen_contract_key(
             &f.passes,
             &self.copy_log,
             &self.image_log,
@@ -1696,6 +1801,7 @@ impl GfxState {
         });
         self.image_log = log;
         if self.image_log.len() != before {
+            self.invalidate_frame();
             self.rebuild_log_indices();
         }
     }
@@ -1706,6 +1812,7 @@ impl GfxState {
         if pending.is_empty() && pending_copies.is_empty() {
             return;
         }
+        self.invalidate_frame();
         let failed: BTreeSet<&[u8]> = failed_targets.iter().map(Vec::as_slice).collect();
         {
             let mut baked = self.baked_images.borrow_mut();
@@ -1812,7 +1919,7 @@ impl GfxState {
         let text_draws = self.text_draws_now();
         let text_revisions = self.text_revisions_now();
         let text_layout = self.text_layout_now();
-        let contract_key = Self::screen_contract_key(
+        let contract_key = self.screen_contract_key(
             &passes,
             &self.copy_log,
             &self.image_log,
@@ -1862,7 +1969,7 @@ impl GfxState {
             }
             for op in &pass.ops {
                 Self::for_each_op_layer(op, |id| {
-                    layer_ids.insert(id);
+                    layer_ids.insert(id.clone());
                 });
             }
         }
@@ -1886,6 +1993,7 @@ impl GfxState {
     }
 
     fn screen_contract_key(
+        &self,
         passes: &[Pass],
         copies: &[CopyOp],
         images: &[ImageOp],
@@ -1900,12 +2008,16 @@ impl GfxState {
             .filter(|pass| !matches!(pass.target, PassTarget::Texture(_)))
             .count();
         h.write_usize(pass_count);
+        let mut hashes = self.screen_hashes.borrow_mut();
+        hashes.cursor = 0;
         for pass in passes {
             if matches!(pass.target, PassTarget::Texture(_)) {
                 continue;
             }
-            hash_pass(&mut h, pass);
+            hash_pass(&mut h, pass, &mut hashes);
         }
+        let used = hashes.cursor;
+        hashes.layers.truncate(used);
 
         h.write_usize(copies.len());
         for copy in copies {
@@ -2211,7 +2323,10 @@ impl GfxState {
             Some(key) => TextureRef::Asset(key.clone()),
             None => layer.texture.clone(),
         };
-        let texture_size = sampler.size(&texture);
+        // A size query can synchronously decode an entire asset. Reject misses
+        // against the declared display rectangle before accessing pixel data.
+        let sampled_size = std::cell::OnceCell::new();
+        let mut texture_size = || *sampled_size.get_or_init(|| sampler.size(&texture));
 
         let display = if let Some(id) = layer.display_rect {
             match self.snapshot_display_size(id) {
@@ -2230,7 +2345,7 @@ impl GfxState {
             layer
                 .image_size()
                 .or_else(|| snapshot.and_then(|id| self.snapshot_sizes.get(&id).copied()))
-                .or(texture_size)
+                .or_else(&mut texture_size)
                 .or_else(|| match &texture {
                     TextureRef::Asset(key) => self.asset_sizes.get(key).copied(),
                     _ => None,
@@ -2272,7 +2387,7 @@ impl GfxState {
                 let ty = oy + ly * i64::from(region.height) / i64::from(display.height);
                 (tx, ty)
             }
-            _ => match texture_size {
+            _ => match texture_size() {
                 Some(size) if size.width > 0 && size.height > 0 => {
                     let tx = lx * i64::from(size.width) / i64::from(display.width);
                     let ty = ly * i64::from(size.height) / i64::from(display.height);
@@ -2337,12 +2452,13 @@ impl GfxState {
                 Some(key) => TextureRef::Asset(key),
                 None => l.texture.clone(),
             };
-            let texture_size = sampler.size(&texture);
+            let sampled_size = std::cell::OnceCell::new();
+            let mut texture_size = || *sampled_size.get_or_init(|| sampler.size(&texture));
             let display = l
                 .display_rect
                 .and_then(|id| self.snapshot_display_size(id))
                 .or_else(|| l.image_size())
-                .or(texture_size)
+                .or_else(&mut texture_size)
                 .or_else(|| match &texture {
                     TextureRef::Asset(key) => self.asset_sizes.get(key).copied(),
                     _ => None,
@@ -2365,7 +2481,7 @@ impl GfxState {
                         oy + ly * i64::from(region.height) / i64::from(display.height),
                     )
                 }
-                _ => match texture_size {
+                _ => match texture_size() {
                     Some(size) if size.width > 0 && size.height > 0 => (
                         lx * i64::from(size.width) / i64::from(display.width),
                         ly * i64::from(size.height) / i64::from(display.height),
@@ -3243,11 +3359,11 @@ impl GfxState {
         script: Option<u32>,
         pc: Option<u32>,
     ) {
-        self.invalidate_frame();
         self.frame = frame;
         if self.try_apply_cg_fast(id, idno, args) {
             return;
         }
+        self.invalidate_frame();
         self.cur_call = script.zip(pc);
         self.cur_call_cmd.clear();
         self.cur_call_cmd.push_str("CG");
@@ -3363,9 +3479,17 @@ impl GfxState {
         layer.transform.x = x;
         layer.transform.y = y;
         layer.z = z;
-        if alpha != prev_alpha || z != prev_z {
+        // A compacted image log may still have a baked prefix keyed by opacity.
+        let changes_prefix = alpha != prev_alpha && self.baked_images.borrow().contains_key(&layer.id);
+        if (alpha > 0) != (prev_alpha > 0) || z != prev_z {
             let layer_id = node.layer.id.clone();
             self.invalidate_order(&layer_id);
+        }
+        if visible == prev_visible && z == prev_z && prev_alpha > 0 && alpha > 0 && !changes_prefix {
+            self.frame_revision.set(self.frame_revision.get().wrapping_add(1));
+            self.discard_baked();
+        } else {
+            self.invalidate_frame();
         }
         true
     }
@@ -4159,7 +4283,7 @@ impl GfxState {
         reads
     }
 
-    #[cfg(debug_assertions)]
+    #[cfg(any(test, debug_assertions))]
     fn scan_snapshot_readers(&self) -> rustc_hash::FxHashMap<CopyId, u64> {
         let mut reads = rustc_hash::FxHashMap::<CopyId, u64>::default();
         {
@@ -6516,23 +6640,27 @@ impl GfxState {
         }
     }
 
-    fn collect_composited(&self, roots: &[LayerId], _cache: &mut ProbeCache) -> rustc_hash::FxHashSet<LayerId> {
+    // This traversal only builds a membership set. Draw order is resolved separately
+    // when emitting passes, so children and IDs can be borrowed directly.
+    fn collect_composited<'r>(&self, roots: impl IntoIterator<Item = &'r LayerId>) -> rustc_hash::FxHashSet<&LayerId> {
         let mut out = rustc_hash::FxHashSet::default();
-        let mut stack: Vec<(LayerId, bool)> = roots.iter().cloned().map(|id| (id, true)).collect();
-        while let Some((id, is_root)) = stack.pop() {
-            let Some(node) = self.nodes.get(&id) else {
-                continue;
-            };
+        let mut stack: Vec<_> = roots
+            .into_iter()
+            .filter_map(|id| self.nodes.get_key_value(id))
+            .map(|pair| (pair, true))
+            .collect();
+        while let Some(((id, node), is_root)) = stack.pop() {
             let keep = if node.layer.is_group() {
                 is_root || node.layer.visible
             } else {
                 node.layer.visible && node.layer.alpha > 0
             };
-            if !node.children.is_empty() {
-                for child in self.child_order(node).iter() {
-                    stack.push((child.clone(), false));
-                }
-            }
+            stack.extend(
+                node.children
+                    .iter()
+                    .filter_map(|child| self.nodes.get_key_value(child))
+                    .map(|pair| (pair, false)),
+            );
             if keep {
                 out.insert(id);
             }
@@ -6540,56 +6668,56 @@ impl GfxState {
         out
     }
 
-    fn for_each_op_layer(op: &Op, mut f: impl FnMut(LayerId)) {
+    fn for_each_op_layer<'a>(op: &'a Op, mut f: impl FnMut(&'a LayerId)) {
         match op {
             Op::Layer(layer) => {
-                f(layer.id.clone());
+                f(&layer.id);
                 if let Some(mask) = &layer.mask {
-                    f(mask.clone());
+                    f(mask);
                 }
             }
             Op::Group(group) => {
-                f(group.layer.id.clone());
-                f(group.offscreen.clone());
+                f(&group.layer.id);
+                f(&group.offscreen);
                 if let Some(mask) = &group.layer.mask {
-                    f(mask.clone());
+                    f(mask);
                 }
             }
             Op::Transition(t) => {
-                f(t.layer.id.clone());
+                f(&t.layer.id);
                 if let Some(id) = &t.from_layer {
-                    f(id.clone());
+                    f(id);
                 }
                 if let Some(id) = t.tid.as_ref() {
-                    f(id.clone());
+                    f(id);
                 }
                 if let Some(id) = &t.to_layer {
-                    f(id.clone());
+                    f(id);
                 }
                 if let Some(mask) = &t.layer.mask {
-                    f(mask.clone());
+                    f(mask);
                 }
             }
             Op::Mask(m) => {
-                f(m.layer.id.clone());
-                f(m.mask.clone());
+                f(&m.layer.id);
+                f(&m.mask);
             }
             Op::Copy(c) => {
-                f(c.dest.clone());
+                f(&c.dest);
                 match &c.source {
-                    CopySource::Layer(id) | CopySource::Group(id) | CopySource::Screen(id) => f(id.clone()),
+                    CopySource::Layer(id) | CopySource::Group(id) | CopySource::Screen(id) => f(id),
                 }
             }
             Op::Image(i) => {
-                f(i.source.clone());
+                f(&i.source);
                 if let Some(id) = &i.source2 {
-                    f(id.clone());
+                    f(id);
                 }
                 if let Some(id) = &i.source3 {
-                    f(id.clone());
+                    f(id);
                 }
                 if let Some(target) = &i.target {
-                    f(target.clone());
+                    f(target);
                 }
             }
         }
@@ -7935,7 +8063,37 @@ fn hash_image_op(h: &mut impl Hasher, image: &ImageOp) {
     hash_op_status(h, image.status);
 }
 
-fn hash_pass(h: &mut impl Hasher, pass: &Pass) {
+// Keep at most one frame of hashes. A retained Weak protects against address
+// reuse, and Arc::make_mut detaches a changed layer from its previous identity.
+#[derive(Default)]
+struct ScreenHashes {
+    layers: Vec<(std::sync::Weak<Layer>, u64)>,
+    cursor: usize,
+}
+
+impl ScreenHashes {
+    fn layer(&mut self, layer: &Arc<Layer>) -> u64 {
+        let index = self.cursor;
+        self.cursor += 1;
+        if let Some((prior, hash)) = self.layers.get(index) {
+            if prior.as_ptr() == Arc::as_ptr(layer) {
+                return *hash;
+            }
+        }
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        hash_layer(&mut h, layer);
+        let value = h.finish();
+        let entry = (Arc::downgrade(layer), value);
+        if index < self.layers.len() {
+            self.layers[index] = entry;
+        } else {
+            self.layers.push(entry);
+        }
+        value
+    }
+}
+
+fn hash_pass(h: &mut impl Hasher, pass: &Pass, hashes: &mut ScreenHashes) {
     match &pass.target {
         PassTarget::Screen => 0u8.hash(h),
         PassTarget::Offscreen(id) => {
@@ -7956,7 +8114,12 @@ fn hash_pass(h: &mut impl Hasher, pass: &Pass) {
     }
     pass.ops.len().hash(h);
     for op in &pass.ops {
-        hash_op(h, op);
+        if let Op::Layer(layer) = op {
+            0u8.hash(h);
+            hashes.layer(layer).hash(h);
+        } else {
+            hash_op(h, op);
+        }
     }
 }
 
@@ -8485,6 +8648,63 @@ mod subtitle_overlay_tests {
     }
 
     #[test]
+    fn reuse_only_stable_frames_and_keep_the_vm_clock() {
+        let mut state = state();
+        let mut text = yu_rt::text::TextState::default().text_frame(0);
+        text.bytes = b"hello".to_vec();
+        state.apply_text_frame(&text);
+        let revision = state.frame_revision();
+        let mut previous = state.frame();
+        for frame in 1..=3 {
+            state.on_event(&VmEvent::FrameStart { frame });
+            state.set_pointer(10, 20);
+            state.on_event(&VmEvent::FrameEnd { frame });
+            state.apply_text_frame(&text);
+            assert!(state.refresh_unchanged_frame(&mut previous, revision));
+            assert_eq!(previous, state.frame());
+        }
+        text.bytes.push(b'!');
+        state.apply_text_frame(&text);
+        assert!(!state.refresh_unchanged_frame(&mut previous, revision));
+        let revision = state.frame_revision();
+        state.clear_text_pending();
+        assert_ne!(state.frame_revision(), revision);
+        let revision = state.frame_revision();
+        state.set_subtitle_overlay(Some(subtitle()));
+        assert_ne!(state.frame_revision(), revision);
+        let revision = state.frame_revision();
+        state.set_subtitle_overlay(Some(subtitle()));
+        assert_eq!(state.frame_revision(), revision);
+        state.set_viewport(Viewport::new(800, 600));
+        assert_ne!(state.frame_revision(), revision);
+    }
+
+    #[test]
+    fn snapshot_age_and_bake_invalidate_cached_projection() {
+        let mut state = state();
+        state.set_layer_asset(&LayerId::new(b":/W0/A"), b"a".to_vec(), SizeU32 { width: 4, height: 4 });
+        state.on_event(&VmEvent::FrameStart { frame: 1 });
+        let snap = state.capture_screen_snapshot().unwrap();
+        state.screen_snapshots.insert(CopyId(1), snap);
+        let mut previous = state.frame();
+        let revision = state.frame_revision();
+        for frame in 2..=3 {
+            state.on_event(&VmEvent::FrameStart { frame });
+            assert!(!state.refresh_unchanged_frame(&mut previous, revision));
+            previous = state.frame();
+        }
+        state.on_event(&VmEvent::FrameStart { frame: 4 });
+        assert!(state.refresh_unchanged_frame(&mut previous, revision));
+        assert_eq!(previous, state.frame());
+        state
+            .pending_copies
+            .borrow_mut()
+            .insert(CopyId(2), LayerId::new(b":/W0/A"));
+        state.commit_baked(&[]);
+        assert!(!state.refresh_unchanged_frame(&mut previous, revision));
+    }
+
+    #[test]
     fn normal_frame_draws_subtitle_topmost() {
         let mut state = state();
         state.set_subtitle_overlay(Some(subtitle()));
@@ -8575,6 +8795,39 @@ mod alpha_zero_leaf_tests {
         id
     }
 
+    #[test]
+    fn onmouse_rejects_outside_display_before_sampling_and_scales_hits() {
+        #[derive(Default)]
+        struct Probe {
+            sizes: usize,
+            pixels: Vec<(i64, i64)>,
+        }
+        impl TextureSampler for Probe {
+            fn size(&mut self, _: &TextureRef) -> Option<SizeU32> {
+                self.sizes += 1;
+                Some(SizeU32 { width: 16, height: 4 })
+            }
+
+            fn sample(&mut self, _: &TextureRef, x: i64, y: i64) -> Option<[u8; 4]> {
+                self.pixels.push((x, y));
+                Some([0, 0, 0, 123])
+            }
+        }
+        let mut state = state();
+        let id = add(&mut state, "BUTTON", 256, 0);
+        let layer = state.layer(&id).unwrap();
+        let mut probe = Probe::default();
+        let mut query = |x| {
+            state
+                .query_onmouse(layer, "ONMOUSE2", Some(x), Some(6), &mut probe)
+                .unwrap()
+        };
+        assert_eq!(query(8), Value::Int(-1));
+        assert_eq!(query(3), Value::Int(123));
+        assert_eq!(probe.sizes, 1);
+        assert_eq!(probe.pixels, [(6, 3)]);
+    }
+
     fn screen_layer_ids(frame: &CompositorFrame) -> Vec<String> {
         let screen = frame
             .passes
@@ -8645,6 +8898,71 @@ mod alpha_zero_leaf_tests {
     }
 
     #[test]
+    fn fading_a_compacted_layer_rebuilds_its_prefix() {
+        let mut state = state();
+        state.cg_names = vec![Some(std::rc::Rc::from("ID")), Some(std::rc::Rc::from("A"))];
+        let id = add(&mut state, "A", 256, 0);
+        state
+            .baked_images
+            .borrow_mut()
+            .insert(id.clone(), (TextureRef::SolidBlack1x1, 256, 9));
+        let revision = state.frame_revision();
+        let mut previous = state.frame();
+        assert_eq!(previous.image_prefixes.get(&id), Some(&9));
+        state.apply_cg_parts(b"A", None, &[ArgValue::new(1, Value::Int(128))], 1, None, None);
+        assert_eq!(state.refresh_frame(&mut previous, revision), FrameRefresh::Rebuild);
+        assert!(state.frame().image_prefixes.is_empty());
+    }
+
+    #[test]
+    fn moving_and_fading_sprites_match_full_projection_and_capture() {
+        let mut state = state();
+        state.cg_names = ["ID", "X", "A", "Z"]
+            .into_iter()
+            .map(|s| Some(std::rc::Rc::from(s)))
+            .collect();
+        add(&mut state, "A", 256, 1);
+        add(&mut state, "B", 255, 2);
+        let mut cached = state.frame();
+        let mut revision = state.frame_revision();
+        for frame in 1..40 {
+            state.on_event(&VmEvent::FrameStart { frame });
+            state.apply_cg_parts(
+                b"A",
+                None,
+                &[ArgValue::new(1, Value::Int(frame as i64))],
+                frame,
+                None,
+                None,
+            );
+            state.apply_cg_parts(
+                b"B",
+                None,
+                &[ArgValue::new(2, Value::Int(255 - frame as i64))],
+                frame,
+                None,
+                None,
+            );
+            state.on_event(&VmEvent::FrameEnd { frame });
+            assert_eq!(state.refresh_frame(&mut cached, revision), FrameRefresh::Updated);
+            let key = state.last_screen_key.get();
+            assert!(state.capture_screen_snapshot().is_none());
+            state.screen_hashes.replace(Default::default());
+            assert_eq!(cached, state.frame());
+            assert_eq!(key, state.last_screen_key.get());
+            revision = state.frame_revision();
+        }
+        // A z-order or visibility change must invalidate even if followed by a move.
+        state.apply_cg_parts(b"B", None, &[ArgValue::new(3, Value::Int(-1))], 40, None, None);
+        state.apply_cg_parts(b"A", None, &[ArgValue::new(1, Value::Int(3))], 40, None, None);
+        assert_eq!(state.refresh_frame(&mut cached, revision), FrameRefresh::Rebuild);
+        revision = state.frame_revision();
+        cached = state.frame();
+        state.apply_cg_parts(b"A", None, &[ArgValue::new(2, Value::Int(0))], 41, None, None);
+        assert_eq!(state.refresh_frame(&mut cached, revision), FrameRefresh::Rebuild);
+    }
+
+    #[test]
     fn cg_fast_path_skips_layer_clone_on_noop_and_applies_mutations() {
         let mut state = state();
         state.cg_names = vec![
@@ -8656,8 +8974,12 @@ mod alpha_zero_leaf_tests {
         let a = add(&mut state, "A", 0, 0);
         let b = add(&mut state, "B", 256, 1);
         let held = Arc::clone(&state.nodes.get(&a).expect("A").layer);
+        let revision = state.frame_revision();
+        let mut previous = state.frame();
         state.apply_cg_parts(b"A", None, &[ArgValue::new(1, Value::Int(0))], 1, None, None);
         assert!(Arc::ptr_eq(&held, &state.nodes.get(&a).expect("A").layer));
+        assert!(state.refresh_unchanged_frame(&mut previous, revision));
+        assert_eq!(previous, state.frame());
 
         state.apply_cg_parts(
             b"A",
@@ -8672,6 +8994,7 @@ mod alpha_zero_leaf_tests {
             None,
         );
         let updated = &state.nodes.get(&a).expect("A").layer;
+        assert!(!state.refresh_unchanged_frame(&mut previous, revision));
         assert_eq!(updated.alpha, 256);
         assert_eq!(updated.z, 10);
         assert_eq!(updated.transform.x, 12.0);

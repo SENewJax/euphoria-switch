@@ -117,6 +117,14 @@ impl GfxCapture {
         self.last_screen = screen;
     }
 
+    fn screen_pixels(&mut self) -> Option<Arc<Surface>> {
+        self.source
+            .as_mut()
+            .and_then(|source| source.read_screen())
+            .map(Arc::new)
+            .or_else(|| self.last_screen.clone())
+    }
+
     fn screen_frame_for(&mut self, id: CopyId, state: &GfxState) -> Option<Rc<Texture>> {
         let mut current = id;
         for _ in 0..8 {
@@ -127,11 +135,7 @@ impl GfxCapture {
                 .find(|copy| copy.id == current && copy.status == yu_gfx::OpStatus::Executable)?;
             match &copy.source {
                 CopySource::Screen(_) => {
-                    let screen = if let Some(surface) = self.source.as_mut().and_then(|source| source.read_screen()) {
-                        Arc::new(surface)
-                    } else {
-                        Arc::clone(self.last_screen.as_ref()?)
-                    };
+                    let screen = self.screen_pixels()?;
                     return Some(Rc::new(Texture {
                         width: screen.width,
                         height: screen.height,
@@ -227,9 +231,24 @@ impl GfxCapture {
         Some(base)
     }
 
+    fn screen_for_replay(&mut self, frame: &CompositorFrame) -> Option<Arc<Surface>> {
+        // The software replay only consults last_screen for screen copies with
+        // no frozen scene. A group copy instead renders its own offscreen pass.
+        if frame.passes.iter().flat_map(|pass| &pass.ops).any(|op| {
+            matches!(op, Op::Copy(copy) if copy.source.is_screen()
+                && copy.status == yu_gfx::OpStatus::Executable
+                && !frame.screen_snapshots.contains_key(&copy.id))
+        }) {
+            self.screen_pixels()
+        } else {
+            None
+        }
+    }
+
     fn replay_snapshot(&mut self, id: CopyId, state: &GfxState) -> Option<Rc<Texture>> {
         let frame = state.frame();
-        self.soft.set_last_screen(self.last_screen.clone());
+        let screen = self.screen_for_replay(&frame);
+        self.soft.set_last_screen(screen);
         self.soft.render_frame(&frame);
         let Some(surface) = self.soft.snapshot_surface(id) else {
             log::warn!(
@@ -614,6 +633,61 @@ mod tests {
             .expect("screen source must produce a snapshot");
         assert_eq!((image.width, image.height), (4, 4));
         assert_eq!(&image.rgba[..4], [200, 100, 50, 255]);
+        assert_eq!(*calls.borrow(), 1);
+    }
+
+    #[test]
+    #[ignore = "requires a graphics adapter"]
+    fn static_sprite_group_reuses_pixels_until_the_asset_changes() {
+        use yu_render::wgpu::WgpuRenderer;
+        let mut state = GfxState::new(screen_copy_table(), GfxConfig::new(Viewport::new(16, 16)));
+        let id = yu_gfx::LayerId::new(b":/W0/Group/Sprite");
+        state.set_layer_asset(&id, b"sprite".to_vec(), SizeU32 { width: 4, height: 4 });
+        let mut frame = state.frame();
+        assert!(frame
+            .passes
+            .iter()
+            .any(|pass| matches!(pass.target, yu_gfx::PassTarget::Offscreen(_))));
+        let store = TextureStore::new(Box::new(MemSource::new(Codec::Cp932)), Codec::Cp932, Vec::new());
+        let mut gpu = WgpuRenderer::new(store).unwrap();
+        let mut prior = None;
+        for rgba in [[255, 1, 2, 255], [5, 240, 9, 255]] {
+            gpu.textures_mut().insert_rgba(b"sprite", 4, 4, rgba.repeat(16));
+            let first = gpu.render_frame(&frame).unwrap();
+            frame.frame += 1;
+            let cached = gpu.render_frame(&frame).unwrap();
+            assert!(first.stats.draw_calls > cached.stats.draw_calls);
+            assert_eq!(first.surface, cached.surface);
+            assert_ne!(prior.as_ref(), Some(&first.surface));
+            prior = Some(first.surface);
+        }
+        gpu.reset();
+        let restored = gpu.render_frame(&frame).unwrap();
+        assert_eq!(prior.as_ref(), Some(&restored.surface));
+    }
+
+    #[test]
+    fn streaming_screen_replay_reads_only_missing_screen_pixels() {
+        let store = TextureStore::new(Box::new(MemSource::new(Codec::Cp932)), Codec::Cp932, Vec::new());
+        let mut capture = GfxCapture::new(store, SharedMem::new(Codec::Cp932));
+        let mut frame = screen_copy_state().frame();
+        frame.screen_snapshots.clear();
+        let fallback = Arc::new(Surface::new(4, 4, [9, 8, 7, 255]));
+        capture.set_last_screen(Some(Arc::clone(&fallback)));
+        assert!(Arc::ptr_eq(&capture.screen_for_replay(&frame).unwrap(), &fallback));
+        let calls = Rc::new(RefCell::new(0));
+        let exact = Surface::new(4, 4, [200, 100, 50, 255]);
+        capture.set_source(Box::new(ScreenSource {
+            surface: Some(exact.clone()),
+            calls: Rc::clone(&calls),
+        }));
+        assert_eq!(*capture.screen_for_replay(&frame).unwrap(), exact);
+        for op in frame.passes.iter_mut().flat_map(|pass| &mut pass.ops) {
+            if let Op::Copy(copy) = op {
+                copy.source = CopySource::Group(yu_gfx::LayerId::new(b":/W0/G/"));
+            }
+        }
+        assert!(capture.screen_for_replay(&frame).is_none());
         assert_eq!(*calls.borrow(), 1);
     }
 

@@ -222,11 +222,22 @@ impl Vm {
             return Err(diag::fatal(code::rt::CMD_WINDOWS, Boundary::Script, "WORD 缺文本窗口").into());
         };
 
-        let translated = self
-            .translation
-            .as_mut()
-            .and_then(|table| table.lookup_word(st.script_id, cmd.pc));
-        let payload = translated.unwrap_or_else(|| w.payload.clone());
+        let payload = Self::word_bytes(self.translation.as_mut(), st.script_id, cmd.pc, &w.payload);
+        self.output_word(st.script_id, payload)
+    }
+
+    pub(in crate::vm) fn word_bytes(
+        table: Option<&mut crate::translation::TranslationTable>,
+        script_id: u32,
+        pc: u32,
+        original: &[u8],
+    ) -> Vec<u8> {
+        table
+            .and_then(|table| table.lookup_word(script_id, pc))
+            .unwrap_or_else(|| original.to_vec())
+    }
+
+    pub(in crate::vm) fn output_word(&mut self, script_id: u32, payload: Vec<u8>) -> Result<StepOutcome, VmError> {
         if self.text.bytes.len() + payload.len() > 0x1FFE {
             self.report(diag::recoverable(
                 code::rt::TEXT_OUT_LIMIT,
@@ -238,7 +249,7 @@ impl Vm {
             ));
             return Ok(StepOutcome::Yield);
         }
-        self.append_text_for_script(st.script_id, &payload);
+        self.append_text_for_script(script_id, &payload);
         self.emit(VmEvent::Text {
             frame: self.frame(),
             id: self.text.layer_id.clone(),
@@ -248,12 +259,20 @@ impl Vm {
     }
 
     pub(super) fn op_returncode(&mut self, st: &mut ExecState, cmd: &Cmd) -> Result<StepOutcome, VmError> {
+        self.apply_returncode(st, cmd.windows.first().map(|w| w.rec))
+    }
+
+    pub(in crate::vm) fn apply_returncode(
+        &mut self,
+        st: &mut ExecState,
+        rec: Option<crate::tables::WindowRec>,
+    ) -> Result<StepOutcome, VmError> {
         use crate::text::flag as tflag;
 
-        let (line_id, packed_line, next_voice) = match cmd.windows.first() {
+        let (line_id, packed_line, next_voice) = match rec {
             Some(w) => {
-                let id = u32::from(w.rec.kind) | (u32::from(w.rec.flag) << 8);
-                (id, id | (u32::from(w.rec.slot) << 16), w.rec.length)
+                let id = u32::from(w.kind) | (u32::from(w.flag) << 8);
+                (id, id | (u32::from(w.slot) << 16), w.length)
             }
             None => (0, 0, 0),
         };

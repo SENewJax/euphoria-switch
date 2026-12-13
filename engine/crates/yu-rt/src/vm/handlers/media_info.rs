@@ -427,10 +427,11 @@ impl Vm {
             if pname == "LET" {
                 let lv = self.eval_lvalue_window(st, w)?;
 
-                let var = self.canonical_var(lv.var);
-                let read = self.read_var(st, var, &lv.indices);
-                if let (Some(args), Ok(v)) = (event_args.as_mut(), read) {
-                    args.push(ArgValue::with_ref(w.rec.kind, v, var));
+                if let Some(args) = event_args.as_mut() {
+                    let var = self.canonical_var(lv.var);
+                    if let Ok(v) = self.read_var(st, var, &lv.indices) {
+                        args.push(ArgValue::with_ref(w.rec.kind, v, var));
+                    }
                 }
                 targets.push(lv);
                 continue;
@@ -467,16 +468,16 @@ impl Vm {
             return Ok(StepOutcome::Continue);
         };
 
-        let wanted = query_args.iter().find_map(|a| {
-            params
-                .get(usize::from(a.slot))
-                .map(String::as_str)
-                .filter(|n| matches!(*n, "SX" | "SY" | "COLOR" | "ONMOUSE" | "ONMOUSE2" | "ONMOUSE3"))
-        });
         let result = host.query(name, &query_args);
         let mut value = match result {
             Ok(v) => Some(v),
             Err(d) => {
+                let wanted = query_args.iter().find_map(|a| {
+                    params
+                        .get(usize::from(a.slot))
+                        .map(String::as_str)
+                        .filter(|n| matches!(*n, "SX" | "SY" | "COLOR" | "ONMOUSE" | "ONMOUSE2" | "ONMOUSE3"))
+                });
                 let mut resolved = None;
                 if name == "CGINFO" && wanted.is_some() {
                     let slot_of = |want: &str| params.iter().position(|p| p == want).map(|i| i as u8);
